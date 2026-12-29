@@ -94,9 +94,6 @@ def login(body: DeviceLogin, db: DB, now: Now, request: Request):
     user = authenticate(db, body)
     device_id = str(body.device_id)
     token = secrets.token_urlsafe(32)
-    # First login and publication both change the stable-channel population.
-    # Serialize even when there is no existing device row to lock.
-    lock_channel(db)
     device = db.get(Device, device_id, with_for_update=True)
     if device is None:
         device = Device(device_id=device_id, member=user.username, registered_version=body.app_version)

@@ -3,6 +3,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 from contracts.release import artifact_name
 from deploy.release import initialize, sign
 from server import cli
-from server.auth import digest, passwords
+from server.auth import COOKIE, digest, passwords
 from server.db import Settings, migrate
 from server.main import create_app
 from server.models import Audit, Device, Member, UpdateEvent
@@ -248,6 +249,110 @@ def test_member_management_requires_admin_and_csrf(system):
     login(http, member["username"])
     assert http.get(USERS).status_code == 403
     assert heartbeat(http, device_login(system, member["username"])).is_success
+
+
+@pytest.mark.parametrize("method, body", [("PATCH", {"enabled": False}), ("DELETE", None)])
+def test_member_edits_require_admin_and_csrf(system, method, body):
+    http, *_ = system
+    target = {"username": "alice"}
+    assert http.request(method, USERS, params=target, json=body).status_code == 401
+    login(http, "alice")
+    assert http.request(method, USERS, params=target, json=body).status_code == 403
+    login(http)
+    assert (
+        http.request(
+            method, USERS, params=target, json=body, headers={"X-CSRF-Token": "bad"}
+        ).status_code
+        == 403
+    )
+    assert http.request(method, USERS, params={"username": "missing"}, json=body).status_code == 404
+    assert http.request(method, USERS, params={"username": "admin"}, json=body).status_code == 409
+
+
+def test_member_edits_revoke_sessions_without_restoring_old_credentials(system):
+    http, engine, *_ = system
+    target = {"username": "alice"}
+    login(http, "alice")
+    first_session = {"Cookie": f"{COOKIE}={http.cookies.get(COOKIE)}"}
+    device = device_login(system)
+    assert heartbeat(http, device).is_success
+    login(http)
+
+    edited = http.patch(USERS, params=target, json={"enabled": False})
+    assert edited.json() == {**target, "enabled": False, "role": "member"}
+    assert http.get(API + "/auth/me", headers=first_session).status_code == 401
+    assert heartbeat(http, device).status_code == 401
+    assert http.post(LOGIN, json={**target, "password": PASSWORD}).status_code == 401
+    assert http.post(DEVICE_LOGIN, json=login_data()).status_code == 401
+    [offline] = http.get(DEVICES, params={"status": "OFFLINE"}).json()["items"]
+    assert offline["device_id"] == device[0] and offline["member"] is None and offline["last_seen_at"]
+
+    edited = http.patch(USERS, params=target, json={"enabled": True})
+    assert edited.json() == {**target, "enabled": True, "role": "member"}
+    assert http.get(API + "/auth/me", headers=first_session).status_code == 401
+    assert heartbeat(http, device).status_code == 401
+    login(http, "alice")
+    second_session = {"Cookie": f"{COOKIE}={http.cookies.get(COOKIE)}"}
+    second_device = device_login(system, device_id=device[0])
+    login(http)
+
+    for invalid in ({"role": "admin"}, {"username": "new-name"}, {"password": ""}):
+        assert http.patch(USERS, params=target, json=invalid).status_code == 422
+    replacement = " another test password "
+    edited = http.patch(USERS, params=target, json={"password": replacement})
+    assert edited.json() == {**target, "enabled": True, "role": "member"}
+    assert http.get(API + "/auth/me", headers=second_session).status_code == 401
+    assert heartbeat(http, second_device).status_code == 401
+    assert http.post(LOGIN, json={**target, "password": PASSWORD}).status_code == 401
+    assert http.post(DEVICE_LOGIN, json=login_data(device_id=device[0])).status_code == 401
+    assert http.post(LOGIN, json={**target, "password": replacement}).is_success
+    assert heartbeat(http, device_login(system, device_id=device[0], password=replacement)).is_success
+    with Session(engine) as db:
+        audits = db.scalars(select(Audit).where(Audit.action == "update_user").order_by(Audit.id)).all()
+        assert [(audit.actor, audit.resource, audit.changes) for audit in audits] == [
+            ("admin", "alice", {"enabled": False}),
+            ("admin", "alice", {"enabled": True}),
+            ("admin", "alice", {"password_changed": True}),
+        ]
+
+
+def test_admin_password_reset_keeps_current_web_session(system):
+    http, *_ = system
+    login(http)
+    other_session = {"Cookie": f"{COOKIE}={http.cookies.get(COOKIE)}"}
+    current = login(http)
+    reply = http.patch(USERS, params={"username": "admin"}, json={"password": "new test password"})
+    assert reply.is_success
+    assert http.get(API + "/auth/me").json() == current
+    assert http.get(API + "/auth/me", headers=other_session).status_code == 401
+
+
+@pytest.mark.parametrize("endpoint", [LOGIN, DEVICE_LOGIN])
+def test_password_reset_rejects_sign_in_already_using_old_password(system, monkeypatch, endpoint):
+    http, *_ = system
+    login(http)
+    verified, resume = Event(), Event()
+    original_verify = type(passwords).verify
+
+    def slow_verify(hasher, password_hash, password):
+        result = original_verify(hasher, password_hash, password)
+        verified.set()
+        assert resume.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(type(passwords), "verify", slow_verify)
+    payload = {"username": "alice", "password": PASSWORD} if endpoint == LOGIN else login_data()
+    with ThreadPoolExecutor(1) as pool:
+        attempt = pool.submit(http.post, endpoint, json=payload)
+        try:
+            assert verified.wait(timeout=5)
+            reply = http.patch(
+                USERS, params={"username": "alice"}, json={"password": "new test password"}
+            )
+            assert reply.is_success
+        finally:
+            resume.set()
+        assert attempt.result(timeout=5).status_code == 401
 
 
 def test_existing_accounts_and_legacy_tokens_remain_valid(system):
@@ -666,6 +771,47 @@ def task_event(**changes):
 def report(http, device, *events):
     device_id, headers = device
     return http.post(TASK_REPORT, headers=headers, json={"device_id": device_id, "events": events})
+
+
+def test_deleting_member_preserves_task_history_and_allows_installation_to_switch(system):
+    http, engine, *_ = system
+    username = "研发/测试?组#一"
+    target = {"username": username}
+    credentials = {**target, "password": PASSWORD}
+    login(http)
+    assert http.post(USERS, json=credentials).is_success
+
+    login(http, username)
+    former_session = {"Cookie": f"{COOKIE}={http.cookies.get(COOKIE)}"}
+    key = str(uuid4())
+    setup = login_data(username, installation_key=key)
+    first = http.post(DEVICE_LOGIN, json=setup).raise_for_status().json()
+    device = first["device_id"], {"Authorization": "Bearer " + first["token"]}
+    assert heartbeat(http, device, installation_key=key).is_success
+    event = task_event()
+    assert report(http, device, event).is_success
+    login(http)
+
+    assert http.delete(USERS, params=target).status_code == 204
+    assert http.get(USERS).json()["total"] == 3
+    assert http.get(API + "/auth/me", headers=former_session).status_code == 401
+    assert http.post(LOGIN, json=credentials).status_code == 401
+    assert http.post(DEVICE_LOGIN, json=setup).status_code == 401
+    assert heartbeat(http, device, installation_key=key).status_code == 401
+    assert http.patch(USERS, params=target, json={"enabled": True}).status_code == 404
+    assert http.delete(USERS, params=target).status_code == 404
+    assert http.post(USERS, json=credentials).status_code == 409
+
+    second = (
+        http.post(DEVICE_LOGIN, json=login_data("bob", installation_key=key)).raise_for_status().json()
+    )
+    assert second["installation_id"] == first["installation_id"]
+    history = http.get(f"{TASKS}/{event['run_id']}").raise_for_status().json()
+    assert history["member"] == username and history["device_status"] == "OFFLINE"
+    assert len(history["events"]) == 1 and history["events"][0]["step"] == event["step"]
+    with Session(engine) as db:
+        audit = db.scalars(select(Audit).where(Audit.action == "delete_user")).one()
+        assert (audit.actor, audit.resource, audit.changes) == ("admin", username, {})
 
 
 def test_device_activity_uses_latest_heartbeat_and_only_while_online(system):

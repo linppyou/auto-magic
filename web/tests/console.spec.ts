@@ -332,6 +332,83 @@ test('新建成员密码必填且原样提交，重名与 CSRF 校验生效', as
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
 })
 
+test('编辑成员密码与状态，确认删除及保护当前账号', async ({ page }) => {
+  await mockAuth(page, 'admin')
+  await page.route('**/api/v1/dashboard/devices**', route => route.fulfill({ json: list([]) }))
+  const admin = { username: 'xiaolin', role: 'admin', enabled: true }
+  const member = { username: '小周 / ?#', role: 'member', enabled: true }
+  let accounts = [admin, member]
+  const password = ' ' + crypto.randomUUID() + ' '
+  const patches: { enabled?: boolean; password?: string }[] = []
+  let deletes = 0
+  await page.route('**/api/v1/admin/users**', route => {
+    const req = route.request()
+    if (req.method() === 'GET') return route.fulfill({ json: list(accounts) })
+    expect(new URL(req.url()).searchParams.get('username')).toBe(member.username)
+    expect(req.headers()['x-csrf-token']).toBe('csrf-test')
+    if (req.method() === 'PATCH') {
+      const changes = req.postDataJSON()
+      patches.push(changes)
+      member.enabled = changes.enabled ?? member.enabled
+      return route.fulfill({ json: member })
+    }
+    expect(req.method()).toBe('DELETE')
+    deletes++
+    if (deletes === 1) return route.fulfill({ status: 503, json: { detail: '服务暂不可用' } })
+    accounts = [admin]
+    return route.fulfill({ status: 204 })
+  })
+  await page.setViewportSize({ width: 320, height: 740 })
+  await page.goto('/')
+  await page.getByRole('button', { name: '用户管理' }).click()
+  const adminRow = page.getByRole('row').filter({ hasText: admin.username })
+  const memberRow = page.getByRole('row').filter({ hasText: member.username })
+  const dialog = page.getByRole('dialog')
+  const status = dialog.getByRole('checkbox', { name: '启用账号' })
+  const secret = dialog.getByLabel('新密码')
+  const save = dialog.getByRole('button', { name: '保存修改' })
+  await expect(adminRow.getByRole('button', { name: '删除' })).toBeDisabled()
+  await adminRow.getByRole('button', { name: '编辑' }).click()
+  await expect(status).toBeDisabled()
+  await dialog.getByRole('button', { name: '取消' }).click()
+  await expect(dialog).toBeHidden()
+
+  await memberRow.getByRole('button', { name: '编辑' }).click()
+  await expect(dialog.getByText(member.username, { exact: true })).toBeVisible()
+  await expect(save).toBeDisabled()
+  await status.uncheck()
+  await save.click()
+  await expect(dialog).toBeHidden()
+  await expect(memberRow.getByText('已停用')).toBeVisible()
+  expect(patches).toEqual([{ enabled: false }])
+
+  await memberRow.getByRole('button', { name: '编辑' }).click()
+  await expect(secret).toHaveValue('')
+  await secret.fill(password)
+  await save.click()
+  await expect(dialog).toBeHidden()
+  expect(Object.keys(patches[1])).toEqual(['password'])
+  expect(patches[1].password === password).toBe(true)
+
+  const remove = memberRow.getByRole('button', { name: '删除' })
+  const confirm = dialog.getByRole('button', { name: '确认删除' })
+  await remove.click()
+  await expect(dialog.getByText(member.username, { exact: true })).toBeVisible()
+  await dialog.getByRole('button', { name: '取消' }).click()
+  await expect(dialog).toBeHidden()
+  expect(deletes).toBe(0)
+  await remove.click()
+  await expect(confirm).toBeInViewport()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+  await confirm.click()
+  await expect(dialog.getByRole('alert')).toHaveText('服务暂不可用')
+  await expect(memberRow).toBeVisible()
+  await confirm.click()
+  await expect(dialog).toBeHidden()
+  await expect(memberRow).toHaveCount(0)
+  expect(deletes).toBe(2)
+})
+
 const runtime = { cpu_percent: 34, available_mb: 7082, max_concurrency: 4, running: 2, queued: 7, blocked_reason: null }
 const monitored = [
   { ...device, activity: 'RUNNING', runtime },

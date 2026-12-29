@@ -25,6 +25,7 @@ class Member(Base):
     password_hash: Mapped[str]
     role: Mapped[str] = mapped_column(String(16))
     enabled: Mapped[bool] = mapped_column(default=True)
+    deleted_at: Mapped[datetime | None]
 
 
 class WebSession(Base):
@@ -117,7 +118,9 @@ class WorkflowHead(Base):
     version: Mapped[str | None] = mapped_column(String(32))
     revision: Mapped[int] = mapped_column(BigInteger)
     __table_args__ = (
-        ForeignKeyConstraint(["workflow_id", "version"], ["workflow_versions.workflow_id", "workflow_versions.version"]),
+        ForeignKeyConstraint(
+            ["workflow_id", "version"], ["workflow_versions.workflow_id", "workflow_versions.version"]
+        ),
     )
 
 

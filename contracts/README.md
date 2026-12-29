@@ -8,6 +8,8 @@
 
 - POST /auth/login JSON {username,password} 和 GET /auth/me 返回 {username,role,csrf_token}，role 为 admin 或 member。POST /auth/logout。
 - GET /admin/users 分页列出账号 {username,role,enabled}。POST /admin/users JSON {username,password} 创建普通成员，仅管理员可用。密码为必填项，重名返回 409。
+- PATCH /admin/users?username=… 更新密码或启用状态，JSON 的 `password`、`enabled` 均可省略，返回 {username,role,enabled}。重置密码或更改启用状态会撤销该账号的网页和设备会话。管理员重置自己的密码时保留本次网页会话。停用当前账号返回 409。
+- DELETE /admin/users?username=… 撤销登录并从用户列表移除账号，返回 204。历史记录和用户名占用会保留。编辑或删除已移除或不存在的账号返回 404。删除当前账号返回 409。两种操作均需要管理员会话和 CSRF 令牌。
 - GET /dashboard/devices 可选 status (ONLINE, OFFLINE, NEVER)、activity（见下文）、version (精确匹配实际版本)、q (搜索别名或当前账号)。每项 {device_id,alias,member,platform,arch,status,activity,runtime,last_seen_at,app_version,updater_version,target_version,stage,error_code}，其中 device_id 是统一展示的安装 ID。member 在主动退出后为 null，status 立即为 OFFLINE，保留 last_seen_at。时间、版本、阶段、错误码可空。stage 是最近更新阶段，离线无最终结果由界面标注结果未知。无上报阶段但有目标为 PENDING。
 - GET /dashboard/presence 使用当前网页会话订阅 SSE，收到 refresh 后重新查询当前设备或任务页，事件不含成员、设备或任务数据。
 - GET /admin/releases 分页，GET /admin/releases/{id} 单个，项为 {id,version,platform,arch,channel,changelog,status,created_by,created_at,published_by,published_at,revision,size,sha256}。status 为 DRAFT、ACTIVE、SUPERSEDED。revision 为签名发布序号（整数）。
