@@ -6,11 +6,23 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QGridLayout, QHeaderView,
-    QLineEdit, QPlainTextEdit, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QGridLayout,
+    QHeaderView,
+    QLineEdit,
+    QPlainTextEdit,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
-from .. import ads, ads_catalog, ads_inputs as inputs
+from .. import ads, ads_catalog
+from .. import ads_inputs as inputs
 from ..ads_state import RESUMABLE
 from ..storage import ClientError
 from ..tasks import journal

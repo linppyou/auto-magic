@@ -5,13 +5,14 @@ import os
 from contextlib import closing
 
 import pytest
+from test_ads import TARGET, request
+from test_ads import device as device
 
 from client.ads_browser import Bridge
-from client.ads_flow import Flow, Pause
+from client.ads_flow import Flow
 from client.ads_state import Checkpoint
 from client.workflows import bundle
 from contracts.ads_catalog import normalize_graph
-from test_ads import TARGET, device, request  # noqa: F401
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("AM_TEST_AUTOMA") != "1", reason="needs temporary Chromium and the built ZIP"
@@ -145,7 +146,7 @@ def test_complete_mock_signup_chromium(chromium, device):
     assert not checkpoint.state.get("pending")
 
 
-def test_editor_export_and_draft_parameters(chromium, device, tmp_path):
+def test_editor_export_and_draft_parameters(chromium):
     from playwright.sync_api import expect
 
     context, bridge = chromium
