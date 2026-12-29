@@ -64,26 +64,26 @@ async function logout() {
 <template>
   <ElConfigProvider :locale="zhCn">
     <main v-if="loading" class="center" role="status">正在加载控制台…</main>
-    <main v-else-if="!user" class="center login">
-      <div class="login-shell">
-        <div class="splash">
-          <div class="brand"><img src="/logo.svg" alt="">Auto Magic</div>
-          <img src="/network.svg" class="network" alt="">
-          <p>设备、任务与版本管理</p>
-        </div>
+    <main v-else-if="!user" class="login">
+      <div class="splash">
+        <img src="/workflow.jpg" class="workflow-art" alt="" fetchpriority="high">
+        <div class="brand"><img src="/logo.svg" alt="">Auto Magic</div>
+      </div>
+      <div class="login-pane">
         <form class="login-form" @submit.prevent="login">
           <h1>登录控制台</h1>
+          <p>使用团队账号管理 Google Ads 开户任务和设备</p>
           <label for="username">账号</label>
           <ElInput id="username" v-model.trim="credentials.username" name="username" autocomplete="username"
             required size="large" placeholder="请输入账号" :prefix-icon="UserRound" />
           <label for="password">密码</label>
           <ElInput id="password" v-model="credentials.password" name="password" autocomplete="current-password"
             required size="large" type="password" show-password placeholder="请输入密码" :prefix-icon="LockKeyhole" />
-          <div class="login-error" role="alert">{{ error }}</div>
+          <div class="login-error" role="alert" aria-live="polite">{{ error }}</div>
           <ElButton type="primary" native-type="submit" size="large" :loading="busy">
             登录 <ArrowRight :size="18" />
           </ElButton>
-          <ClientDownload login />
+          <div class="download-area"><ClientDownload login /></div>
         </form>
       </div>
     </main>
@@ -107,11 +107,11 @@ async function logout() {
             <button v-if="user.role === 'admin'" :aria-current="section === 'users' ? 'page' : undefined" @click="section = 'users'">
               <UsersRound />用户管理
             </button>
-            <ClientDownload />
           </nav>
           <div class="profile">
+            <ClientDownload />
             <span class="avatar">{{ user.username.slice(0, 1).toUpperCase() }}</span>
-            <div><b>{{ user.username }}</b><small>{{ user.role === 'admin' ? '管理员' : '成员' }}</small></div>
+            <div><b :title="user.username">{{ user.username }}</b><small>{{ user.role === 'admin' ? '管理员' : '成员' }}</small></div>
             <button class="logout" aria-label="退出登录" title="退出登录" :disabled="busy" @click="logout"><LogOut /></button>
           </div>
         </div>

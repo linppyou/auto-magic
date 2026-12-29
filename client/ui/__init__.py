@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from contracts.tasks import Runtime
@@ -22,7 +22,7 @@ from ..tasks.dispatcher import Dispatcher
 from ..tasks.resources import Monitor
 from .ads import AdsView
 from .tasks import BatchView, show_timeline
-from .views import Desktop
+from .views import Desktop, Page
 from .workflow import WorkflowView
 
 
@@ -32,11 +32,11 @@ class Window(Desktop):
     workflow_progress = Signal(str)
     task_event = Signal(object)
 
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, *, preview=False):
         self.data_dir = data_dir
         self.profile = storage.profile(data_dir)
         self.hub = Environments(data_dir)
-        super().__init__(self.profile)
+        super().__init__(self.profile, preview=preview)
         self.workers = ThreadPoolExecutor(max_workers=5, thread_name_prefix="client")
         self._active = set()
         self._pending_auth = None
@@ -66,6 +66,9 @@ class Window(Desktop):
         self.username.returnPressed.connect(self.password.setFocus)
         self.refresh_button.clicked.connect(lambda: self._refresh(manual=True))
         self.search.textChanged.connect(self._render)
+        self.group_filter.changed.connect(self._render)
+        self.status_filter.changed.connect(self._render)
+        self.table.action_requested.connect(self._act)
         self.check_button.clicked.connect(lambda: self._check(manual=True))
         self.check_button.setEnabled(bool(self.profile.token_ref))
         self.check_timer = QTimer(self)
@@ -223,8 +226,12 @@ class Window(Desktop):
             sample = self.monitor.read()
             running, queued, blocked = self.ads.usage
             return Runtime(
-                cpu_percent=sample.cpu, available_mb=sample.available_mb, max_concurrency=self.limit,
-                running=running, queued=queued, blocked_reason=blocked,
+                cpu_percent=sample.cpu,
+                available_mb=sample.available_mb,
+                max_concurrency=self.limit,
+                running=running,
+                queued=queued,
+                blocked_reason=blocked,
             )
         dispatcher = self.dispatcher
         if dispatcher:
@@ -239,8 +246,10 @@ class Window(Desktop):
         )
 
     def _measure(self):
-        if self.batch and self.pages.currentIndex() == 4:
+        if self.current_page in (Page.PREVIEW_BATCH, Page.ADS):
             profile = self.profile
+            if self.current_page == Page.ADS and "ads-run" in self._active:
+                self.ads.reload()
             self._submit(
                 "measure",
                 lambda: (
@@ -257,7 +266,9 @@ class Window(Desktop):
             return
         self._submit(
             "pulse",
-            lambda: reporting.heartbeat(value, updater.revision(self.data_dir), self._runtime(), self.data_dir),
+            lambda: reporting.heartbeat(
+                value, updater.revision(self.data_dir), self._runtime(), self.data_dir
+            ),
         )
         self._send_events()
 
@@ -359,7 +370,8 @@ class Window(Desktop):
 
     def _sync_workflow(self):
         locked = bool(
-            self._active & {"open", "close", "workflow", "update", "sheet", "template", "ads-run", "ads-editor"}
+            self._active
+            & {"open", "close", "workflow", "update", "sheet", "template", "ads-run", "ads-editor"}
             or self._pending_action
             or self._changing_account
         )
@@ -472,8 +484,12 @@ class Window(Desktop):
             journal.set_limit(self.data_dir, value)
             self.limit = value
         except (sqlite3.Error, OSError, ClientError):
-            self.batch.limit.setValue(self.limit)
-            self.batch.note.setText("并发上限未保存，请检查本机数据库。")
+            note = self.ads.notice if self.current_page == Page.ADS else self.batch.note
+            note.setText("并发上限未保存，请检查本机数据库。")
+        for view in (self.batch, self.ads.stats if self.ads else None):
+            if view and view.limit.value() != self.limit:
+                with QSignalBlocker(view.limit):
+                    view.limit.setValue(self.limit)
 
     def _run_batch(self):
         if (
@@ -504,21 +520,22 @@ class Window(Desktop):
     def closeEvent(self, event):
         if self._active & {"ads-run", "ads-editor"}:
             event.ignore()
-            self.show_page(5)
+            self.show_page(Page.ADS)
             self.ads.notice.setText("Google Ads 任务仍在运行，请等待当前操作结束后再关闭。")
             return
         if "workflow" in self._active:
             event.ignore()
-            self.show_page(3 if self._single else 4)
+            self.show_page(Page.PREVIEW if self._single else Page.PREVIEW_BATCH)
             notice = self.workflow.details if self._single else self.batch.note
             notice.setText("工作流仍在运行，请等待环境回收后再关闭客户端。")
             return
         super().closeEvent(event)
 
-    def _page_changed(self, index):
-        if index != 1:
+    def _page_changed(self):
+        section = self.current_page
+        if section != Page.SETTINGS:
             self.password.setText("")
-        if index == 3 and not self.workflow:
+        if section == Page.PREVIEW and not self.workflow:
             self.workflow = WorkflowView(self.workflow_body)
             self.workflow.run.clicked.connect(self._run_workflow)
             self.workflow.cancel.clicked.connect(self._stop_batch)
@@ -533,7 +550,7 @@ class Window(Desktop):
             )
             self._load_history()
             self._sync_workflow()
-        if index == 4:
+        if section == Page.PREVIEW_BATCH:
             if not self.batch:
                 self.batch = BatchView(self.batch_body, self.data_dir, self.limit)
                 self.batch.load.clicked.connect(self._choose_sheet)
@@ -543,19 +560,25 @@ class Window(Desktop):
                 self.batch.limit.valueChanged.connect(self._set_limit)
             self._sync_workflow()
             self._measure()
-        if index == 5:
+        if section == Page.ADS:
             if not self.ads:
                 self.ads = AdsView(self, self.ads_body)
+                self.ads.stats.limit.valueChanged.connect(self._set_limit)
                 self.ads.change_profile()
             else:
                 self.ads.reload()
             self._sync_workflow()
-        if index in (0, 3, 5) or (index == 4 and not self._hub_ready):
+            self._measure()
+        if section in (Page.ENVIRONMENTS, Page.PREVIEW, Page.ADS) or (
+            section == Page.PREVIEW_BATCH and not self._hub_ready
+        ):
             self._refresh()
 
     def _poll(self):
         if (
-            self.pages.currentIndex() in (0, 3, 4, 5) and self.isVisible() and not self.isMinimized()
+            self.current_page in (Page.ENVIRONMENTS, Page.PREVIEW, Page.PREVIEW_BATCH, Page.ADS)
+            and self.isVisible()
+            and not self.isMinimized()
         ) or any(row.state == "已打开" for row in self._rows):
             self._refresh()
 
@@ -615,7 +638,7 @@ class Window(Desktop):
             self._pending_action or self._active & {"open", "close", "workflow", "ads-run", "ads-editor"}
         )
         self.loading.setVisible(not self._rows and not self._hub_ready and not self._last_hub_error)
-        self.display_rows(self._rows, title, detail, self._act, busy=busy)
+        self.display_rows(self._rows, title, detail, busy)
         self._sync_workflow()
 
     def _hub_finished(self, name, result, error):
@@ -678,7 +701,11 @@ class Window(Desktop):
             self._sync_workflow()
         elif name == "measure":
             if not error and result[2] == self.profile:
-                self.batch.show_resources(result[0], result[1], bool(self.profile.token_ref), result[3])
+                for view in (self.batch, self.ads.stats if self.ads else None):
+                    if view:
+                        view.show_resources(
+                            result[0], result[1], bool(self.profile.token_ref), result[3]
+                        )
         elif name in ("login", "logout"):
             self._auth_finished(name, result, error)
             self._sync_workflow()
@@ -697,7 +724,7 @@ class Window(Desktop):
         elif name == "pulse":
             self.report_status.setText("未连接" if error else "已连接")
             self.heartbeat_note.setText(error or f"上次心跳    {result:%H:%M:%S}")
-            if not error and self.ads and self.pages.currentIndex() == 5:
+            if not error and self.ads and self.current_page == Page.ADS:
                 self.ads.reload()
             if self._offline and not error:
                 self._check()

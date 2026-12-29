@@ -3,7 +3,6 @@
 from datetime import datetime
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -14,19 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import workflows
-from .views import button, card, form_row, input_box, label, line
-
-
-class Choice(QComboBox):
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor("#526e80" if self.isEnabled() else "#99a9b6"), 1.6))
-        x, y = self.width() - 14, self.height() // 2
-        painter.drawLine(x - 4, y - 2, x, y + 2)
-        painter.drawLine(x, y + 2, x + 4, y - 2)
-        painter.end()
+from .controls import Choice, button, card, form_row, input_box, label, line
 
 
 class WorkflowView:

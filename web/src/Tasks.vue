@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ElButton, ElInput, ElPagination } from 'element-plus'
-import { ChevronRight, ListChecks, RefreshCw, Search, TriangleAlert, X } from '@lucide/vue'
+import { ChevronRight, ListChecks, Search, TriangleAlert, X } from '@lucide/vue'
+import ListHeader from './ListHeader.vue'
 import { connections, stamp, type Device, type Task } from './api'
 import { duration, problem, state, statuses, steps, workflows } from './tasks'
 import { useList } from './useList'
@@ -41,13 +42,7 @@ function clear() {
 </script>
 
 <template>
-  <div class="page-heading">
-    <div>
-      <h1>任务记录<span v-if="data" class="count">{{ data.total }}</span></h1>
-      <p v-if="refreshed">上次刷新 {{ stamp(refreshed) }} · 每 10 秒自动同步</p>
-    </div>
-    <ElButton :loading="loading" @click="refresh"><RefreshCw v-if="!loading" />刷新</ElButton>
-  </div>
+  <ListHeader title="任务记录" :count="data?.total" :loading="loading" :refreshed="refreshed" @refresh="refresh" />
   <div v-if="error" class="warning" role="alert">
     <TriangleAlert /> {{ data ? '暂时无法刷新，已保留上次数据' : '任务加载失败' }} · {{ error }}
   </div>

@@ -474,7 +474,7 @@ def test_desktop_batch_real_hubstudio(system, monkeypatch):
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(table), "Excel"))
     monkeypatch.setattr(updater, "check", lambda *a, **kw: "OK")
     app = QApplication.instance() or QApplication([])
-    window = Window(system.data)
+    window = Window(system.data, preview=True)
     steps = []
     window.task_event.connect(lambda e: steps.append((e.row_number, e.step)))
 

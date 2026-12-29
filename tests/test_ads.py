@@ -336,6 +336,80 @@ def test_desktop_members_and_admin_see_their_own_controls(device, monkeypatch):
         window.close()
 
 
+def test_ads_import_and_steps_share_the_current_accounts_history(device, monkeypatch):
+    from test_client_ui import settle
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QFileDialog
+
+    from client.hubstudio.api import Row
+    from client.tasks import journal
+    from client.tasks.resources import Sample
+    from client.ui import Page, Window
+    from client.ui.ads import Source
+
+    @contextmanager
+    def session(hub, code, resume_marker=None):
+        yield (
+            Browser([{"stage": "verified", "verification": "verified"}]),
+            SimpleNamespace(marker="test"),
+        )
+
+    path = device.root / "ads.json"
+    tasks = [
+        dict(task_id=f"verify-{i}", environment="10001", mode="check", params=TARGET) for i in range(2)
+    ]
+    path.write_text(json.dumps(tasks))
+    other = replace(device.profile, device_id=str(uuid4()))
+    hidden = journal.enqueue_ads(device.root, other, "99999", "1.0.0")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(path), "JSON"))
+    monkeypatch.setattr(ads.ads_browser, "session", session)
+    monkeypatch.setattr(journal, "flush", lambda *_: 0)
+    app = QApplication.instance() or QApplication(["ads-import"])
+    window = Window(device.root)
+    monkeypatch.setattr(window.hub, "refresh", lambda **_: [Row("10001", "测试", "已关闭", "", "打开")])
+    monkeypatch.setattr(window.hub, "close", lambda *args, **kwargs: None)
+    monkeypatch.setattr(window.monitor, "read", lambda **kw: Sample(5, 4096, 8192))
+    try:
+        window.show()
+        window.navigation.button(Page.ADS).click()
+        settle(app, window)
+        view = window.ads
+        view.source.setCurrentIndex(Source.FILE)
+        view.stats.limit.setValue(3)
+        assert journal.get_limit(device.root) == window.limit == 3
+        assert not view.run.isEnabled()
+        view.select_file.click()
+        settle(app, window)
+        assert view.preview.rowCount() == 2 and view.run.isEnabled()
+        assert view.preview.item(0, 0).text() == "verify-0"
+        view.run.click()
+        assert view.source.currentIndex() == Source.HISTORY
+        assert not view.stats.limit.isEnabled() and not view.run.isVisible()
+        settle(app, window)
+        assert len(view.records) == 2 and all(row["status"] == "verified" for row in view.records)
+        view.table.selectRow(0)
+        run_id = view._selected_run()
+        owner = device.profile.device_id
+        assert view.steps.isEnabled() and journal.timeline(device.root, run_id, ads_owner=owner)
+        assert not journal.timeline(device.root, hidden.run_id, ads_owner=owner)
+        assert view.batch_selector.count() == 2
+        view.batch_selector.setCurrentIndex(1)
+        settle(app, window)
+        assert view.table.rowCount() == 2
+        assert {event.run_id for _, event in view.attempts} == {r["run_id"] for r in view.records}
+        assert not view.proceed.isVisible()
+        assert not journal.latest(device.root, hidden.batch_id, ads_owner=owner)
+        view.source.setCurrentIndex(Source.JSON)
+        view.json.setPlainText(path.read_text())
+        assert [r.task_id for r in view._request()] == ["verify-0", "verify-1"]
+        view.clear_button.click()
+        assert not view.json.toPlainText() and not view.imported and not view.preview.rowCount()
+    finally:
+        window.shutdown()
+        window.close()
+
+
 def test_supplement_never_retargets_or_reissues_authorization(device):
     record = ads._new(device.root, device.profile, request(actions=["pay"]))
     record.state.update(cid=TARGET["cid"], used=["pay"])

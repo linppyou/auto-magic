@@ -67,7 +67,8 @@ async function copyChecksum() {
 </script>
 
 <template>
-  <button type="button" :class="{ 'login-download': login }" aria-haspopup="dialog" @click="show">
+  <button type="button" :class="login ? 'login-download' : 'nav-download'" aria-haspopup="dialog"
+    :title="login ? undefined : '下载客户端'" @click="show">
     <Download />{{ login ? '下载 Windows 客户端' : '下载客户端' }}
   </button>
   <ElDialog v-model="open" append-to-body align-center width="460px" title="下载客户端" @close="request?.abort()">
@@ -103,12 +104,12 @@ async function copyChecksum() {
 </template>
 
 <style scoped>
-.login-download, .installer {
+.installer {
   display: flex; align-items: center; justify-content: center; gap: 8px;
   width: 100%; min-height: 42px; border-radius: 8px; font-size: 14px; font-weight: 550;
 }
-.login-download { margin-top: 12px; color: var(--blue); border: 1px solid #ccd7f7 }
-.login-download:hover { background: #f2f5ff }
+.login-download { min-height: 36px; font-weight: 500; color: var(--muted) }
+.login-download:hover { color: var(--blue) }
 .installer { margin-top: 20px; background: var(--blue); color: white; text-decoration: none }
 .installer:hover { background: #274ad6 }
 .filename { text-align: center; margin-top: 8px; overflow-wrap: anywhere }

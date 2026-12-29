@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { ElButton, ElDialog, ElInput, ElPagination } from 'element-plus'
-import { ChevronRight, Monitor, RefreshCw, Search, TriangleAlert } from '@lucide/vue'
+import { ChevronRight, Monitor, Search, TriangleAlert } from '@lucide/vue'
+import ListHeader from './ListHeader.vue'
 import { connections as labels, stamp, systemLabel, type Device, type Runtime } from './api'
 import { useList } from './useList'
 
@@ -63,13 +64,8 @@ function stageTitle(d: Device) {
 </script>
 
 <template>
-  <div class="page-heading" :class="{ compact: releaseId }">
-    <div>
-      <h1>{{ releaseId ? '目标设备' : '设备列表' }}<span v-if="data" class="count">{{ data.total }}</span></h1>
-      <p v-if="refreshed">上次刷新 {{ stamp(refreshed) }} · 登录状态实时刷新 · 每 10 秒同步</p>
-    </div>
-    <ElButton :loading="loading" @click="refresh"><RefreshCw v-if="!loading" />刷新</ElButton>
-  </div>
+  <ListHeader :title="releaseId ? '目标设备' : '设备列表'" :count="data?.total" :compact="!!releaseId"
+    :loading="loading" :refreshed="refreshed" @refresh="refresh" />
 
   <div v-if="error" class="warning" role="alert">
     <TriangleAlert /> {{ data ? '暂时无法刷新，已保留上次数据' : '设备加载失败' }} · {{ error }}

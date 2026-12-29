@@ -22,8 +22,7 @@ from contracts.tasks import MAX_CONCURRENCY, TaskEvent
 from .. import workflows
 from ..tasks import journal
 from ..tasks.resources import REASONS
-from .views import button, card, label, line
-from .workflow import Choice
+from .controls import Choice, button, card, label, line
 
 WORKFLOW_NAMES = {**workflows.FLOWS, WORKFLOW_ID: "Google Ads 开户与验证"}
 ERRORS = {
@@ -51,6 +50,9 @@ def table(headers):
     widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    widget.horizontalHeader().setDefaultAlignment(
+        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+    )
     widget.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
     widget.horizontalHeader().setMinimumSectionSize(98)
     return widget
@@ -63,10 +65,10 @@ def put(widget, row, values):
         widget.setItem(row, col, item)
 
 
-def show_timeline(parent, root, run_id):
+def show_timeline(parent, root, run_id, *, ads_owner=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle("任务步骤")
-    dialog.resize(680, 490)
+    dialog.resize(680, min(580, max(450, parent.height() - 56)))
     body = QVBoxLayout(dialog)
     body.setContentsMargins(22, 20, 22, 20)
     title = label("执行记录", "title")
@@ -80,7 +82,7 @@ def show_timeline(parent, root, run_id):
 
     def refresh():
         try:
-            events = journal.timeline(root, run_id)
+            events = journal.timeline(root, run_id, ads_owner=ads_owner)
         except (OSError, sqlite3.Error):
             note.setText("无法读取本机记录。")
             return
@@ -89,7 +91,9 @@ def show_timeline(parent, root, run_id):
             return
         last = events[-1][0]
         title.setText(f"第 {last.row_number} 行   ·   {journal.OUTCOMES[last.status]}")
-        subtitle.setText(f"{WORKFLOW_NAMES[last.workflow_id]}  ·  {last.version}\n任务  {run_id}\n批次  {last.batch_id}")
+        subtitle.setText(
+            f"{WORKFLOW_NAMES[last.workflow_id]}  ·  {last.version}\n任务  {run_id}\n批次  {last.batch_id}"
+        )
         grid.setRowCount(len(events))
         for index, (event, receipt) in enumerate(events):
             stamp = event.occurred_at.astimezone().strftime("%H:%M:%S")
@@ -106,7 +110,11 @@ def show_timeline(parent, root, run_id):
         if last.error_code:
             parts.append(ERRORS[last.error_code])
         if last.needs_check:
-            parts.append("请核对 Ads 执行结果" if last.workflow_id == WORKFLOW_ID else "请在 Hubstudio 核实环境释放情况")
+            parts.append(
+                "请核对 Ads 执行结果"
+                if last.workflow_id == WORKFLOW_ID
+                else "请在 Hubstudio 核实环境释放情况"
+            )
         note.setText("    ".join(parts))
 
     refresh()
@@ -118,7 +126,45 @@ def show_timeline(parent, root, run_id):
     dialog.deleteLater()
 
 
-class BatchView:
+class TaskResources:
+    """Resource readout and per-install limit shared by Ads and the preview tool."""
+
+    def __init__(self, limit):
+        self.limit = QSpinBox()
+        self.limit.setButtonSymbols(QSpinBox.ButtonSymbols.PlusMinus)
+        self.limit.setAccessibleName("最高并发数")
+        self.limit.setRange(1, MAX_CONCURRENCY)
+        self.limit.setValue(limit)
+        self.limit.setFixedSize(74, 34)
+        self.limit.setToolTip("CPU 达到 85% 或可用内存不足时，暂停打开新环境。")
+        self.resources = label("正在读取资源…", "muted", True)
+        self.sync_note = label("", "muted", True)
+
+    def show_resources(self, runtime, pending, logged, conflicts):
+        cpu = f"{runtime.cpu_percent}%" if runtime.cpu_percent is not None else "未知"
+        memory = f"{runtime.available_mb / 1024:.1f} GB" if runtime.available_mb is not None else "未知"
+        values = [
+            f"CPU  {cpu}",
+            f"可用内存  {memory}",
+            f"运行  {runtime.running}",
+            f"排队  {runtime.queued}",
+        ]
+        if runtime.blocked_reason:
+            values.append(REASONS[runtime.blocked_reason] + "，暂停启动")
+        self.resources.setText("   ·   ".join(values))
+        if conflicts:
+            self.sync_note.setText(
+                f"{pending} 条步骤记录未同步，其中 {conflicts} 项任务上报冲突，请核实。"
+            )
+        elif logged:
+            self.sync_note.setText(
+                f"{pending} 条步骤记录待上报" if pending else "当前账号的任务记录已同步"
+            )
+        else:
+            self.sync_note.setText("尚未登录总控")
+
+
+class BatchView(TaskResources):
     def __init__(self, body, root, limit):
         self.root = root
         self.jobs = []
@@ -129,14 +175,7 @@ class BatchView:
         self.running = False
         self.refreshing = False
         setup = card(body)
-        self.limit = QSpinBox()
-        self.limit.setAccessibleName("最高并发数")
-        self.limit.setRange(1, MAX_CONCURRENCY)
-        self.limit.setValue(limit)
-        self.limit.setFixedSize(74, 32)
-        self.limit.setToolTip("CPU 达到 85% 或可用内存不足时，暂停打开新环境。")
-        self.resources = label("正在读取资源…", "muted", True)
-        self.sync_note = label("", "muted", True)
+        super().__init__(limit)
         line(setup, label("本机资源", "title"), None, label("最高并发数", "muted"), self.limit)
         setup.addWidget(self.resources)
         setup.addWidget(self.sync_note)
@@ -196,29 +235,6 @@ class BatchView:
             and self.history.currentData() == ""
         )
         self.detail.setEnabled(bool(self.indices) and self.grid.currentRow() >= 0)
-
-    def show_resources(self, runtime, pending, logged, conflicts):
-        cpu = f"{runtime.cpu_percent}%" if runtime.cpu_percent is not None else "未知"
-        memory = f"{runtime.available_mb / 1024:.1f} GB" if runtime.available_mb is not None else "未知"
-        values = [
-            f"CPU  {cpu}",
-            f"可用内存  {memory}",
-            f"运行  {runtime.running}",
-            f"排队  {runtime.queued}",
-        ]
-        if runtime.blocked_reason:
-            values.append(REASONS[runtime.blocked_reason] + "，暂停启动")
-        self.resources.setText("     ·     ".join(values))
-        if conflicts:
-            self.sync_note.setText(
-                f"{pending} 条步骤记录未同步，其中 {conflicts} 项任务上报冲突，请核实。"
-            )
-        elif logged:
-            self.sync_note.setText(
-                f"{pending} 条步骤记录待上报" if pending else "当前账号的任务记录已同步"
-            )
-        else:
-            self.sync_note.setText("未登录总控，本次任务只保存在本机。")
 
     def refresh_history(self):
         self.history.blockSignals(True)

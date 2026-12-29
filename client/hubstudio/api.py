@@ -2,7 +2,8 @@
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock
 
@@ -19,12 +20,64 @@ class Status:
 
 
 @dataclass(frozen=True)
+class EnvironmentDetails:
+    """Display-only fields from env/list, kept in memory for the current team."""
+
+    serial: str = ""
+    group: str = ""
+    labels: tuple[str, ...] = ()
+    remark: str = ""
+    core: str = ""
+    system: str = ""
+    proxy_type: str = ""
+    ip: str = ""
+    location: str = ""
+    opened: str = ""
+    created: str = ""
+
+    @classmethod
+    def from_api(cls, item: dict):
+        def text(key, limit=100):
+            value = item.get(key)
+            return value.strip()[:limit] if isinstance(value, str) else ""
+
+        labels = item.get("labels")
+        if not isinstance(labels, list):
+            labels = []
+        try:
+            ip = str(ip_address(text("lastUsedIp")))
+        except ValueError:
+            ip = ""
+        places = [text("lastCountry"), text("lastRegion"), text("lastCity")]
+        agent = text("ua", 512)
+        # Android also includes Linux, and mobile Apple agents can include Mac OS X.
+        platforms = ("Android", "iPhone", "iPad", "Windows", "Mac OS X", "Linux")
+        system = next((name for name in platforms if name in agent), "")
+        return cls(
+            serial=_id(item.get("serialNumber"))[:32],
+            group=text("tagName"),
+            labels=tuple(
+                label.strip()[:80] for label in labels if isinstance(label, str) and label.strip()
+            ),
+            remark=text("remark", 2048),
+            core=_id(item.get("coreVersion"))[:32],
+            system="macOS" if system == "Mac OS X" else system,
+            proxy_type=text("proxyTypeName"),
+            ip=ip,
+            location=" · ".join(dict.fromkeys(filter(None, places))),
+            opened=text("openTime", 32),
+            created=text("createTime", 32),
+        )
+
+
+@dataclass(frozen=True)
 class Row:
     code: str
     name: str
     state: str
     reason: str
     action: str = ""
+    details: EnvironmentDetails = field(default_factory=EnvironmentDetails, repr=False)
 
 
 class HubError(ClientError):
@@ -78,6 +131,7 @@ class LocalAPI:
         self.config = config or HubSettings()
         self.address = origin(self.config.address, local=True)
         self.groups: dict[str, str] = {}
+        self.details: dict[str, EnvironmentDetails] = {}
         self._transport = transport
         self.list_timeout = list_timeout
         self._next: dict[str, float] = {}
@@ -132,9 +186,10 @@ class LocalAPI:
             raise HubError("Hubstudio 响应格式不正确，请检查接口版本。") from None
 
     def list_environments(self) -> dict[str, str]:
-        """Page through the signed-in user's list. Discard account and proxy fields."""
+        """Replace name and display caches only after all pages have succeeded."""
         visible: dict[str, str] = {}
         groups: dict[str, str] = {}
+        details: dict[str, EnvironmentDetails] = {}
         page = 1
         while True:
             data = self._request("env/list", {"current": page, "size": 200}, timeout=self.list_timeout)
@@ -147,6 +202,7 @@ class LocalAPI:
                 if code in visible:
                     raise HubError("环境列表分页内容重复，请刷新并确认接口版本。")
                 groups[code] = _group(item, _group(data))
+                details[code] = EnvironmentDetails.from_api(item)
                 name = item.get("containerName")
                 visible[code] = name[:150] if isinstance(name, str) and name else code
             total = _positive(data.get("total"))
@@ -154,6 +210,7 @@ class LocalAPI:
                 break
             page += 1
         self.groups = groups
+        self.details = details
         return visible
 
     def statuses(self, codes) -> dict[str, Status]:

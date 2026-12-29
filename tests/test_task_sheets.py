@@ -75,7 +75,7 @@ def test_batch_controls_and_timeline(tmp_path, monkeypatch):
     qt = QApplication.instance() or QApplication([])
     storage.initialize(tmp_path)
     path = tmp_path / "sheet.xlsx"
-    window = Window(tmp_path)
+    window = Window(tmp_path, preview=True)
     monkeypatch.setattr(window.hub, "refresh", lambda **kw: [Row("123", "测试", "已关闭", "", "打开")])
     monkeypatch.setattr(window.monitor, "read", lambda **kw: Sample(10, 5000, 8000))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(path), "Excel"))

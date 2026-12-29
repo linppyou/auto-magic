@@ -12,7 +12,7 @@ from deploy.cross import build
 
 LAUNCH = (
     '@echo off\r\nsetlocal\r\nset "AM_CLIENT_DIR=%LOCALAPPDATA%\\AutoMagic-{variant}Preview"\r\n'
-    'start "" "%~dp0app\\AutoMagicApp.exe"\r\n'
+    'start "" "%~dp0app\\AutoMagicApp.exe" --preview\r\n'
 )
 
 

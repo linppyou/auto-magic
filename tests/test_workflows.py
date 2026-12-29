@@ -356,7 +356,7 @@ def test_controls_recheck_selection_and_serialize(hub, monkeypatch):
     from client.ui import Window
 
     qt = QApplication.instance() or QApplication([])
-    window = Window(hub.data_dir)
+    window = Window(hub.data_dir, preview=True)
     window.hub = hub
     rows = [Row("812345", "示例环境", "已关闭", "可用", "打开"), Row("52", "其他", "使用中", "占用")]
     monkeypatch.setattr(hub, "refresh", lambda **kw: list(rows))

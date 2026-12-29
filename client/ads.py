@@ -87,6 +87,8 @@ def _run(record: Checkpoint, profile: Profile, bridge, progress: Callable, stop:
     if batch:
         record.save("正在启动本行任务。")
     last = journal.enqueue_ads(record.root, profile, record.task.environment, record.version, **batch)
+    # Keep the local task linked to its latest attempt, including after a resume.
+    record.snapshot["run_id"] = last.run_id
 
     def report(stage: str, message: str):
         nonlocal last

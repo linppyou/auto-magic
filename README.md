@@ -1,8 +1,8 @@
 # Auto Magic
 
-Auto Magic 提供桌面客户端、FastAPI 服务和 Vue 总控网页。成员通过单条表单或 Excel / CSV 在本机调度获准的 Hubstudio 环境。管理员在网页上查看全队设备、资源、任务和异常步骤，普通成员只看自己名下的记录。总控不远程操纵浏览器。
+Auto Magic 提供桌面客户端、FastAPI 服务和 Vue 总控网页。成员通过单条表单、Excel 或 JSON 在本机调度获准的 Hubstudio 环境。管理员在网页上查看全队设备、资源、任务和异常步骤，普通成员只看自己名下的记录。总控不远程操纵浏览器。
 
-客户端的「Google Ads」支持首次开户、接续开户和只读状态查询。管理员在 Automa 调试后通过总控手动发布，全体成员的客户端自动同步。参见[开户与验证](./client/README.md#google-ads-开户与验证)。原「运行工作流」和「批量任务」用于内置演示表单，详见[批量操作](./client/README.md#批量任务)和[Mac 调试](./client/README.md#mac-单任务调试)。
+客户端在「Google Ads」中集中提供首次开户、接续开户、只读状态查询、批量导入和执行记录。管理员在 Automa 调试后通过总控手动发布，全体成员的客户端自动同步。参见[开户与验证](./client/README.md#google-ads-开户与验证)。内置登记表的[演示工具](./client/README.md#运行工作流)由试用包或源码预览模式提供。
 
 [第一阶段计划与验收清单](./第一阶段实施计划.md) · [服务端与账号管理](./server/README.md) · [桌面端与 Hubstudio](./client/README.md) · [总控网页](./web/README.md) · [接口字段](./contracts/README.md) · [Windows 构建和部署](./deploy/README.md)
 

@@ -11,10 +11,11 @@ APP_USER_MODEL_ID = "PPSpace.AutoMagic.Desktop"
 ICON_SIZES = (16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 256)
 
 # The desktop must also work with no web assets on disk. See test_branding.py.
-LOGO_SVG = b"""<svg width="40" height="40" viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg">
-  <rect width="40" height="40" rx="12" fill="#3358ee"/>
-  <path fill="white" d="m5 31 12-22h6l12 22h-7L20 16l-8 15Z"/>
-  <path fill="#7df3e1" d="m20 22 5 9H15Z"/>
+LOGO_SVG = b"""<svg width="48" height="48" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
+  <path fill="#182BB5" d="M18 7h5l4.6 34H18l-4-28Z"/>
+  <path fill="#182BB5" d="M36 7h5.5L48 41H37l-5-28Z"/>
+  <path fill="#3157FA" d="M0 41 12.5 10.7A6 6 0 0 1 18 7h5L9.1 41Z"/>
+  <path fill="#3157FA" d="M18 41 30.5 10.7A6 6 0 0 1 36 7h5.5L27.6 41Z"/>
 </svg>"""
 
 

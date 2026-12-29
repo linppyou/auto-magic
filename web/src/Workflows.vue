@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
 import { ElButton, ElDialog, ElInput, ElMessage, ElPagination } from 'element-plus'
-import { FileUp, RefreshCw, TriangleAlert, Workflow } from '@lucide/vue'
+import { FileUp, TriangleAlert, Workflow } from '@lucide/vue'
+import ListHeader from './ListHeader.vue'
 import { api, messageOf, stamp, type Page } from './api'
 import { useList } from './useList'
 
@@ -13,13 +14,12 @@ type Version = {
   published_at: string
 }
 interface Catalog extends Page<Version> { current_version: string | null; revision: number }
-const { data, error, page, loading, refresh } = useList<Version, Catalog>(() => '/admin/workflows')
+const { data, error, page, loading, refreshed, refresh } = useList<Version, Catalog>(() => '/admin/workflows')
 const selected = shallowRef<Version | 'new'>()
 const version = ref('')
 const busy = ref(false)
 const problem = ref('')
 const graph = shallowRef<ReturnType<typeof releaseGraph>>()
-const fileName = ref('')
 const revision = ref(0)
 const interval = computed(() => graph.value?.nodes.find(node => node.label === 'ads-review')?.data.intervalSeconds)
 const labels = ['trigger', 'ads-target', 'ads-business', 'ads-settings', 'ads-billing', 'ads-verification', 'ads-review']
@@ -64,7 +64,6 @@ function show(choice: Version | 'new') {
   version.value = choice === 'new' ? '' : choice.version
   revision.value = data.value.revision
   graph.value = undefined
-  fileName.value = ''
   problem.value = ''
 }
 
@@ -73,19 +72,19 @@ async function chooseFile(event: Event) {
   const file = input.files?.[0]
   graph.value = undefined
   problem.value = ''
-  fileName.value = ''
   if (!file) return
-  input.value = ''
   if (file.size > 1024 * 1024) {
+    input.value = ''
     problem.value = '工作流文件不得超过 1 MiB。'
     return
   }
+  const stillSelected = () => input.isConnected && input.files?.[0] === file && selected.value === 'new'
   try {
     const definition = releaseGraph(JSON.parse(await file.text()))
-    if (selected.value !== 'new') return
-    graph.value = definition
-    fileName.value = file.name
+    if (stillSelected()) graph.value = definition
   } catch {
+    if (!stillSelected()) return
+    input.value = ''
     problem.value = '请检查文件格式、手动触发器和六个开户节点的连线。'
   }
 }
@@ -119,16 +118,9 @@ async function save() {
 </script>
 
 <template>
-  <div class="page-heading">
-    <div>
-      <h1>工作流管理</h1>
-      <p>发布后全体成员自动同步，已开始的任务继续使用原版本。</p>
-    </div>
-    <div class="actions">
-      <ElButton :loading="loading" @click="refresh"><RefreshCw v-if="!loading" />刷新</ElButton>
-      <ElButton type="primary" :disabled="!data" @click="show('new')"><FileUp />发布工作流</ElButton>
-    </div>
-  </div>
+  <ListHeader title="工作流管理" :loading="loading" :refreshed="refreshed" @refresh="refresh">
+    <ElButton type="primary" :disabled="!data" @click="show('new')"><FileUp />发布工作流</ElButton>
+  </ListHeader>
   <div v-if="error" class="warning" role="alert"><TriangleAlert />{{ error }}</div>
   <section class="panel" aria-label="Google Ads 开户与验证">
     <div class="toolbar flow-name">
@@ -169,9 +161,10 @@ async function save() {
     :close-on-press-escape="!busy" @close="selected = undefined">
     <div class="release-workflow">
       <template v-if="selected === 'new'">
-        <label>版本号<ElInput v-model.trim="version" placeholder="例如 1.0.0" maxlength="32" :disabled="busy" /></label>
+        <label>版本号<ElInput v-model.trim="version" size="large" placeholder="例如 1.0.0" maxlength="32" :disabled="busy" /></label>
         <label>Automa 发布文件<input type="file" accept=".json" :disabled="busy" @change="chooseFile" /></label>
-        <p v-if="graph">{{ fileName }} · 6 个业务节点 · 每 {{ interval }} 秒查询审核状态</p>
+        <p v-if="graph" class="validated" role="status">6 个业务节点 · 每 {{ interval }} 秒查询审核状态</p>
+        <p>发布后全体成员自动同步，已开始的任务继续使用原版本。</p>
       </template>
       <p v-else>将 {{ version }} 设为全体成员的新任务默认版本，原任务仍使用各自绑定的版本。</p>
       <div v-if="problem" class="warning" role="alert">{{ problem }}</div>
@@ -186,8 +179,8 @@ async function save() {
 </template>
 
 <style scoped>
-.flow-name { display:flex; align-items:center; gap:16px; justify-content:space-between; flex-wrap:wrap }
+.flow-name { flex-direction: row; align-items: center }
 .release-workflow { display:grid; gap:18px; line-height:1.6 }
 .release-workflow label { display:grid; gap:6px; font-weight:500 }
-.release-workflow input[type=file] { width:100%; padding:12px; border:1px dashed var(--line); border-radius:8px }
+.release-workflow input[type=file] { width: 100%; padding: 12px; border: 1px dashed #c9d2e4; border-radius: 8px }
 </style>

@@ -255,6 +255,46 @@ def test_current_team_pagination_and_bulk_status(hub):
         controller.refresh(reload=True)
 
 
+def test_hub_metadata_follows_the_visible_page_without_storing_private_fields(hub, data):
+    controller, api = hub
+    item = api.pages[0][0]
+    item.update(
+        serialNumber=42,
+        tagName="运营",
+        labels=["开户", None, "复核"],
+        remark="北区",
+        lastUsedIp="192.0.2.8",
+        lastCountry="美国",
+        lastRegion="纽约",
+        lastCity="纽约",
+        proxyTypeName="Socks5",
+        proxyAccount="private-proxy",
+        coreVersion=148,
+        ua="Mozilla/5.0 (Linux; Android 12)",
+        openTime="2026-12-29 10:15:00",
+    )
+    [row] = controller.refresh()
+    info = row.details
+    assert (info.serial, info.group, info.labels, info.remark) == (
+        "42",
+        "运营",
+        ("开户", "复核"),
+        "北区",
+    )
+    assert (info.system, info.core, info.proxy_type) == ("Android", "148", "Socks5")
+    assert (info.ip, info.location, info.opened) == ("192.0.2.8", "美国 · 纽约", "2026-12-29 10:15:00")
+    assert all(s not in repr(info) for s in ("private-proxy", "excluded", "ignored", "Mozilla"))
+    assert b"192.0.2.8" not in (data / "client.db").read_bytes()
+    api.pages = [[dict(item, tagName="替换")], [item]]
+    with pytest.raises(HubError, match="分页"):
+        controller.refresh(reload=True)
+    assert controller.api.details == {"23": info}
+    api.pages = [[{"containerCode": 46, "labels": None, "lastUsedIp": "unknown"}]]
+    [other] = controller.refresh(reload=True)
+    assert other.details == hubstudio.api.EnvironmentDetails()
+    assert set(controller.api.details) == {"46"}
+
+
 def test_current_login_supersedes_stale_manual_settings(hub, data):
     _, api = hub
     storage.save_settings(

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { ElButton, ElPagination } from 'element-plus'
-import { PackageOpen, PackagePlus, RefreshCw, TriangleAlert } from '@lucide/vue'
+import { PackageOpen, PackagePlus, TriangleAlert } from '@lucide/vue'
+import ListHeader from './ListHeader.vue'
 import { sizeLabel, stamp, systemLabel, type Release } from './api'
 import { useList } from './useList'
 import ReleaseDialog from './ReleaseDialog.vue'
@@ -12,16 +13,9 @@ const selected = ref<Release | 'new'>()
 </script>
 
 <template>
-  <div class="page-heading">
-    <div>
-      <h1>版本管理<span v-if="data" class="count">{{ data.total }}</span></h1>
-      <p v-if="refreshed">上次刷新 {{ stamp(refreshed) }} · 每 10 秒自动刷新</p>
-    </div>
-    <div class="actions">
-      <ElButton :loading="loading" @click="refresh"><RefreshCw v-if="!loading" />刷新</ElButton>
-      <ElButton type="primary" @click="selected = 'new'"><PackagePlus />新建版本</ElButton>
-    </div>
-  </div>
+  <ListHeader title="版本管理" :count="data?.total" :loading="loading" :refreshed="refreshed" @refresh="refresh">
+    <ElButton type="primary" @click="selected = 'new'"><PackagePlus />新建版本</ElButton>
+  </ListHeader>
   <div v-if="error" class="warning" role="alert">
     <TriangleAlert /> {{ data ? '暂时无法刷新，已保留上次数据' : '版本加载失败' }} · {{ error }}
   </div>

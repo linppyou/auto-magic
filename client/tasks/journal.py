@@ -180,28 +180,33 @@ def recover(root: Path):
             )
 
 
-def batches(root: Path):
+def batches(root: Path, *, ads_owner: str | None = None):
     with closing(storage._read(root)) as db:
         return db.execute(
             """SELECT t.batch_id,count(*) AS total,min(t.rowid) AS start,e.body
                FROM tasks t JOIN task_events e ON e.run_id=t.run_id AND e.sequence=1
-               GROUP BY t.batch_id ORDER BY start DESC"""
+               WHERE :owner IS NULL OR (t.owner=:owner AND json_extract(e.body, '$.workflow_id')=:flow)
+               GROUP BY t.batch_id ORDER BY start DESC""",
+            {"owner": ads_owner, "flow": WORKFLOW_ID},
         ).fetchall()
 
 
-def latest(root: Path, batch_id: str):
+def latest(root: Path, batch_id: str, *, ads_owner: str | None = None):
     with closing(storage._read(root)) as db:
         return [
             (row["container_code"], TaskEvent.model_validate_json(row["body"]))
             for row in db.execute(
                 """SELECT t.container_code,e.body FROM tasks t JOIN task_events e
-                   ON e.run_id=t.run_id AND e.sequence=t.latest WHERE t.batch_id=? ORDER BY t.row_number""",
-                (batch_id,),
+                   ON e.run_id=t.run_id AND e.sequence=t.latest
+                   WHERE t.batch_id=:batch
+                     AND (:owner IS NULL OR (t.owner=:owner AND json_extract(e.body, '$.workflow_id')=:flow))
+                   ORDER BY t.row_number""",
+                {"batch": batch_id, "owner": ads_owner, "flow": WORKFLOW_ID},
             )
         ]
 
 
-def timeline(root: Path, run_id: str):
+def timeline(root: Path, run_id: str, *, ads_owner: str | None = None):
     with closing(storage._read(root)) as db:
         return [
             (TaskEvent.model_validate_json(row["body"]), row["receipt"])
@@ -210,8 +215,10 @@ def timeline(root: Path, run_id: str):
                       WHEN pending_device IS NULL THEN '已上报'
                       WHEN run_id IN (SELECT run_id FROM task_conflicts) THEN '上报冲突'
                       ELSE '待上报' END AS receipt
-                   FROM task_events JOIN tasks USING(run_id) WHERE run_id=? ORDER BY sequence""",
-                (run_id,),
+                   FROM task_events JOIN tasks USING(run_id) WHERE run_id=:run
+                     AND (:owner IS NULL OR (owner=:owner AND json_extract(body, '$.workflow_id')=:flow))
+                   ORDER BY sequence""",
+                {"run": run_id, "owner": ads_owner, "flow": WORKFLOW_ID},
             )
         ]
 

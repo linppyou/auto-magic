@@ -56,7 +56,7 @@ def test_desktop_window_uses_application_icon(qt, monkeypatch, tmp_path):
     assert observed[0] == "register"
     for item in observed[1:]:
         assert {s.width() for s in item.availableSizes()} == set(branding.ICON_SIZES)
-        assert item.pixmap(32).toImage().pixelColor(6, 6).name() == "#3358ee"
+        assert item.pixmap(32).toImage().pixelColor(6, 19).name() == "#3157fa"
 
 
 def test_packaged_icon_matches_qt_and_web(qt, tmp_path):
@@ -74,7 +74,8 @@ def test_packaged_icon_matches_qt_and_web(qt, tmp_path):
         frame = QImage.fromData(png)
         assert frame.width() == frame.height() == pixels
         assert frame.pixelColor(0, 0).alpha() == 0
-        assert frame.pixelColor(pixels // 2, pixels * 7 // 10).name() == "#7df3e1"
+        assert frame.pixelColor(pixels // 5, pixels * 3 // 5).name() == "#3157fa"
+        assert frame.pixelColor(pixels * 4 // 5, pixels * 13 // 20).name() == "#182bb5"
         decoded = icon.pixmap(pixels).toImage()
         assert decoded.convertToFormat(
             QImage.Format.Format_ARGB32_Premultiplied

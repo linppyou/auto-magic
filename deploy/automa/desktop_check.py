@@ -40,7 +40,7 @@ def run(args, root):
         require("Microsoft YaHei UI" in QFontDatabase.families(), "offscreen font unavailable")
         app.setFont(QFont("Microsoft YaHei UI"))
     storage.initialize(root)
-    window = Window(root)
+    window = Window(root, preview=True)
     window.resize(1110, 740)
     window.hub.api.list_timeout = 90
 

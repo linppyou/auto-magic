@@ -14,7 +14,7 @@ from filelock import FileLock, Timeout
 
 from .. import storage
 from ..storage import ClientError, Hold
-from .api import HubError, LocalAPI, Row, Status
+from .api import EnvironmentDetails, HubError, LocalAPI, Row, Status
 
 
 def process_identity(pid: int | None, marker: str) -> float | None:
@@ -160,25 +160,30 @@ class Environments:
     def _classify(self, code: str, status: Status, hold: Hold | None, manual: bool) -> Row:
         name = self.names[code]
         group = self.api.groups.get(code)
+        details = self.api.details.get(code, EnvironmentDetails())
+
+        def row(state, reason, action=""):
+            return Row(code, name, state, reason, action, details)
+
         if hold and group and hold.group_code and group != hold.group_code:
-            return Row(code, name, "需检查", "请在 Hubstudio 切回原团队后刷新")
+            return row("需检查", "请在 Hubstudio 切回原团队后刷新")
         if status.code == self.api.config.closed and not status.pid:
             if hold and (hold.state in ("OWNED", "CLOSING") or manual):
                 self._release(hold)
                 hold = None
             if not hold:
-                return Row(code, name, "已关闭", "可在本机打开", "打开")
+                return row("已关闭", "可在本机打开", "打开")
         if hold:
             if status.code == self.api.config.opened and self._ours(hold, status):
-                return Row(code, name, "已打开", "由本客户端打开", "关闭")
+                return row("已打开", "由本客户端打开", "关闭")
             if hold.state != "CHECK":
                 storage.set_hold(self.data_dir, replace(hold, state="CHECK"))
-            return Row(code, name, "需检查", "请在 Hubstudio 核实关闭后手动刷新")
+            return row("需检查", "请在 Hubstudio 核实关闭后手动刷新")
         if status.code == self.api.config.opened:
-            return Row(code, name, "使用中", "由其他会话打开")
+            return row("使用中", "由其他会话打开")
         if status.code in ("1", "2"):
-            return Row(code, name, "启动中" if status.code == "1" else "关闭中", "等待 Hubstudio 确认")
-        return Row(code, name, "未知", "请在 Hubstudio 核实环境状态后刷新")
+            return row("启动中" if status.code == "1" else "关闭中", "等待 Hubstudio 确认")
+        return row("未知", "请在 Hubstudio 核实环境状态后刷新")
 
     @contextmanager
     def _authorized_operation(self, code: str, *, closing: bool):

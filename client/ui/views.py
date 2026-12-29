@@ -1,27 +1,21 @@
-"""Qt widgets for the local desktop views."""
+"""Desktop navigation, settings and environment controls."""
 
 import platform
+from enum import IntEnum
 from html import escape
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QButtonGroup,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
-    QHeaderView,
-    QLabel,
     QLineEdit,
     QMainWindow,
     QProgressBar,
-    QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -29,141 +23,92 @@ from PySide6.QtWidgets import (
 from .. import reporting
 from ..branding import application_icon
 from ..version import APP_VERSION, UPDATER_VERSION
+from .controls import button, card, form_row, icon, input_box, label, line
+from .environments import EnvironmentTable, FilterButton, matches
 
 STYLE = """
-QMainWindow, QWidget#canvas { background: #f5f7fa; }
-QWidget { color: #172d41; font-size: 14px; }
-QWidget#rail { background: #12283b; }
-#rail QLabel { color: #b7cada; font-size: 13px; }
-#rail QLabel#brand { color: white; font-weight: 700; font-size: 19px; }
-#rail QLabel#device { color: white; font-weight: 600; font-size: 15px; }
-#rail QPushButton { text-align: left; padding: 13px 16px; background: transparent;
-    border: none; color: #c0d3e0; font-size: 15px; }
-#rail QPushButton:hover { background: #1c374b; }
-#rail QPushButton:checked { background: #255062; color: #e6fffb; }
-#rail QFrame#divider { background: #30475b; max-height: 1px; }
-QLabel#heading { font-size: 26px; font-weight: 700; letter-spacing: 0.5px; }
-QLabel#title { font-size: 17px; font-weight: 600; }
-QLabel#version { font-size: 34px; font-weight: 700; color: #11695f; }
-QLabel#muted { color: #5c7184; font-size: 13px; }
-QLabel#feedback { color: #106953; font-size: 13px; }
-QFrame#card { border-radius: 12px; border: 1px solid #e0e7ee; background: white; }
-QComboBox { background: white; padding: 8px 24px 8px 8px; border: 1px solid #cfdae3; border-radius: 6px; }
+QMainWindow, QDialog, QWidget#canvas { background: white; }
+QWidget { color: #192131; font-size: 14px; }
+QWidget#rail { background: #f7f8fb; border-right: 1px solid #e5e8ef; }
+#rail QLabel { color: #657085; font-size: 12px; }
+#rail QLabel#brand { color: #101933; font-weight: 700; font-size: 19px; letter-spacing: -0.6px; }
+#rail QLabel#device { color: #242d41; font-weight: 600; font-size: 14px; }
+#rail QPushButton { text-align: left; padding: 12px 13px; background: transparent;
+    border: none; color: #49556c; font-size: 14px; font-weight: 500; }
+#rail QPushButton:hover { background: #eff1f6; }
+#rail QPushButton:checked { background: #e8eeff; color: #2449e6; font-weight: 600; }
+#rail QFrame#divider { background: #e2e6ee; max-height: 1px; }
+QLabel#heading { font-size: 24px; font-weight: 650; color: #121b30; }
+QLabel#title { font-size: 16px; font-weight: 600; }
+QLabel#count { color: #545f74; background: #eff2f7; border-radius: 5px; padding: 3px 8px;
+    font-size: 13px; font-weight: 600; }
+QLabel#version { font-size: 34px; font-weight: 700; color: #2d50ed; }
+QLabel#muted { color: #657085; font-size: 13px; }
+QLabel#feedback { color: #334b88; font-size: 13px; }
+QFrame#card { border: 0; border-top: 1px solid #e5e8ef; background: white; }
+QLineEdit, QComboBox, QPlainTextEdit, QSpinBox { background: white; padding: 7px 10px; min-height: 20px;
+    border: 1px solid #d9dfe9; border-radius: 7px; selection-background-color: #2d50ed; }
+QSpinBox { padding: 4px 7px; }
+QComboBox { padding-right: 24px; }
 QComboBox::drop-down { border: none; width: 24px; }
-QComboBox:focus { border-color: #11887a; }
-QComboBox:disabled, QLineEdit:disabled { color: #8495a4; background: #f1f4f6; }
-QLineEdit { background: #ffffff; border: 1px solid #cfdae3; padding: 8px;
-    border-radius: 6px; selection-background-color: #087d73; }
-QLineEdit:focus { border: 1px solid #11887a; }
-QLineEdit:read-only { color: #5b7185; background: #f3f7fa; }
-QPushButton { border-radius: 7px; padding: 9px 16px; background: #fff;
-    border: 1px solid #cddce6; color: #254458; font-weight: 600; }
-QPushButton:hover { background: #f0faf8; border-color: #4caaa0; }
-QPushButton#primary { background: #087a70; border-color: #087a70; color: white; }
-QPushButton#primary:hover { background: #09645c; }
-QPushButton#row { color: #0a7066; background: #e8f7f3; border: none; padding: 5px 14px; }
-QPushButton#row:hover { background: #cff0e8; }
-QPushButton:disabled,QPushButton#primary:disabled,QPushButton#row:disabled {
-    color: #8596a7; border-color: #e2e8ed; background: #f1f4f6; }
-QHeaderView::section { background: #f2f6f8; color: #51697e; padding: 10px 6px;
-    border: none; font-size: 13px; font-weight: 600; }
-QTableWidget { border: none; background: white; }
-QTableWidget::item { padding: 0 6px; border-bottom: 1px solid #edf1f4; }
-QScrollArea,QWidget#content { background: transparent; border: 0; }
-QProgressBar { background: #e1eeed; border: none; border-radius: 4px; max-height: 8px; }
-QProgressBar::chunk { background: #119988; border-radius: 4px; }
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QSpinBox:focus { border-color: #3157fa; }
+QLineEdit:read-only { color: #5d6a82; background: #f7f8fb; }
+QComboBox:disabled, QLineEdit:disabled, QSpinBox:disabled { color: #7d8799; background: #f6f8fb; }
+QPushButton { border-radius: 7px; padding: 8px 14px; min-height: 18px; background: white;
+    border: 1px solid #d9dfe9; color: #303b51; font-weight: 500; }
+QPushButton:hover, QPushButton:focus { background: #f6f8ff; border-color: #aabbff; color: #2449e6; }
+QPushButton#primary { background: #2d50ed; border-color: #2d50ed; color: white; font-weight: 550; }
+QPushButton#primary:hover { background: #2344d2; }
+QPushButton#primary:focus { border-color: #142e9f; }
+QPushButton#filter { font-size: 13px; padding: 8px 14px; }
+QPushButton#filter::menu-indicator { subcontrol-position: center right; right: 7px; }
+QPushButton#row, QPushButton#link { color: #2d50ed; font-size: 13px; border: none; padding: 5px 6px; }
+QPushButton#row { background: #edf1ff; }
+QPushButton#row:hover, QPushButton#link:hover { background: #e1e9ff; }
+QPushButton:disabled, QPushButton#primary:disabled, QPushButton#row:disabled, QPushButton#link:disabled {
+    color: #8894a6; border-color: #e5e8ef; background: #f4f6f9; }
+QMenu, QComboBox QAbstractItemView { background: white; color: #192131; padding: 4px;
+    selection-background-color: #eaf0ff; selection-color: #2344d2; border: 1px solid #dde2ec; }
+QMenu::item { padding: 7px 24px; }
+QMenu::item:selected { color: #2449e6; background: #eaf0ff; }
+QHeaderView::section { background: #f5f7fb; color: #59657b; padding: 10px 8px;
+    border: none; font-size: 13px; font-weight: 500; }
+QTableWidget { border: none; background: white; selection-background-color: #eaf0ff; selection-color: #203ba8; }
+QTableWidget::item { padding: 0 6px; border-bottom: 1px solid #e8ebf1; font-size: 13px; }
+QTableWidget::item:selected { color: #203ba8; background: #eaf0ff; }
+QScrollArea, QWidget#content { background: transparent; border: 0; }
+QProgressBar { background: #e5eaff; border: none; border-radius: 3px; max-height: 6px; }
+QProgressBar::chunk { background: #3157fa; border-radius: 3px; }
+QTabBar::tab { color: #57647b; background: white; padding: 9px 14px;
+    border-bottom: 2px solid #e5e8ef; font-size: 13px; }
+QTabBar::tab:selected { color: #2d50ed; border-color: #2d50ed; font-weight: 600; }
+QTabBar::tab:hover { color: #2449e6; }
+QTabBar#sources::tab { background: #f3f5f9; font-size: 14px; padding: 8px 16px;
+    border: 1px solid #f3f5f9; }
+QTabBar#sources::tab:first { border-top-left-radius: 7px; border-bottom-left-radius: 7px; }
+QTabBar#sources::tab:last { border-top-right-radius: 7px; border-bottom-right-radius: 7px; }
+QTabBar#sources::tab:selected { background: #e8eeff; color: #2449e6; border-color: #e8eeff; }
 """
 
-# Local vector icons remain sharp on high-DPI displays.
-ICONS = {
-    "ads": "M3 10v4h4l11 5V5L7 10H3z M7 14l2 6h3l-1-4 M21 10v4",
-    "workflow": "M4 3h6v6H4z M14 15h6v6h-6z M7 9v6q0 3 3 3h4 M14 4l6 3-6 3z",
-    "tasks": "M4 4h16v16H4z M4 9h16 M4 14h16 M10 9v11",
-    "env": "M3 4h18v16H3z M3 9h18 M6 6.5h.1 M9 6.5h.1",
-    "settings": "M3 6h4m4 0h10 M3 12h10m4 0h4 M3 18h5m4 0h9 M7 4h4v4H7z M13 10h4v4h-4z M8 16h4v4H8z",
-    "updates": "M12 3v12m-5-5 5 5 5-5 M4 15v5h16v-5",
-    "refresh": "M20 9a8.5 8.5 0 1 0 .2 5 M20 3v6h-6",
-}
 
-
-def icon(name: str, tint="#9cdbcf") -> QIcon:
-    source = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-        <path d="{ICONS[name]}" fill="none" stroke="{tint}" stroke-width="1.9"
-         stroke-linecap="round" stroke-linejoin="round"/></svg>"""
-    pixmap = QPixmap(96, 96)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    QSvgRenderer(source.encode()).render(painter)
-    painter.end()
-    return QIcon(pixmap)
-
-
-def label(text="", style="", wrap=False):
-    item = QLabel()
-    item.setTextFormat(Qt.TextFormat.PlainText)
-    item.setText(text)
-    item.setWordWrap(wrap)
-    item.setObjectName(style)
-    return item
-
-
-def input_box(hint="", value="", password=False):
-    box = QLineEdit(value)
-    box.setPlaceholderText(hint)
-    if password:
-        box.setEchoMode(QLineEdit.EchoMode.Password)
-    return box
-
-
-def button(text, primary=False):
-    action = QPushButton(text)
-    action.setCursor(Qt.CursorShape.PointingHandCursor)
-    if primary:
-        action.setObjectName("primary")
-    return action
-
-
-def card(container):
-    panel = QFrame()
-    panel.setObjectName("card")
-    layout = QVBoxLayout(panel)
-    layout.setContentsMargins(22, 20, 22, 20)
-    layout.setSpacing(14)
-    container.addWidget(panel)
-    return layout
-
-
-def form_row(parent, fields):
-    layout = QGridLayout()
-    layout.setHorizontalSpacing(16)
-    layout.setVerticalSpacing(6)
-    for idx, (name, field) in enumerate(fields):
-        layout.addWidget(label(name, "muted"), 0, idx)
-        layout.addWidget(field, 1, idx)
-        layout.setColumnStretch(idx, 1)
-    parent.addLayout(layout)
-
-
-def line(parent, *items):
-    row = QHBoxLayout()
-    row.setSpacing(10)
-    for item in items:
-        if item is None:
-            row.addStretch()
-        else:
-            row.addWidget(item)
-    parent.addLayout(row)
+class Page(IntEnum):
+    ENVIRONMENTS = 0
+    SETTINGS = 1
+    UPDATES = 2
+    PREVIEW = 3
+    PREVIEW_BATCH = 4
+    ADS = 5
 
 
 class Desktop(QMainWindow):
-    def __init__(self, profile):
+    def __init__(self, profile, *, preview=False):
         super().__init__()
         self.setWindowTitle("Auto Magic")
         self.setWindowIcon(application_icon())
         self.setStyleSheet(STYLE)
         desktop = self.screen().availableGeometry()
         self.setMinimumSize(800, 520)
-        self.resize(min(1110, desktop.width() - 30), min(740, desktop.height() - 58))
+        self.resize(min(1280, desktop.width() - 30), min(820, desktop.height() - 58))
         canvas = QWidget()
         canvas.setObjectName("canvas")
         self.setCentralWidget(canvas)
@@ -172,31 +117,49 @@ class Desktop(QMainWindow):
         shell.setSpacing(0)
         rail = QFrame()
         rail.setObjectName("rail")
-        rail.setFixedWidth(196)
+        rail.setFixedWidth(188)
         shell.addWidget(rail)
         self.pages = QStackedWidget()
+        self._page_widgets = {}
         shell.addWidget(self.pages, 1)
         sidebar = QVBoxLayout(rail)
-        sidebar.setContentsMargins(17, 30, 17, 23)
-        sidebar.setSpacing(7)
+        sidebar.setContentsMargins(14, 22, 14, 20)
+        sidebar.setSpacing(6)
         logo = label()
-        logo.setPixmap(self.windowIcon().pixmap(31, 31))
+        logo.setPixmap(self.windowIcon().pixmap(32, 32))
         line(sidebar, logo, label("Auto Magic", "brand"), None)
-        sidebar.addSpacing(34)
+        sidebar.addSpacing(24)
         self.navigation = QButtonGroup(self)
-        for idx, name, glyph in [
-            (0, "浏览器环境", "env"),
-            (5, "Google Ads", "ads"),
-            (3, "运行工作流", "workflow"),
-            (4, "批量任务", "tasks"),
-            (1, "连接设置", "settings"),
-            (2, "软件更新", "updates"),
-        ]:
-            tab = button("   " + name)
-            tab.setIcon(icon(glyph))
-            tab.setIconSize(QSize(19, 19))
+        links = [
+            (Page.ENVIRONMENTS, "浏览器环境", "env"),
+            (Page.ADS, "Google Ads", "ads"),
+        ]
+        if preview:
+            links.extend(
+                [
+                    (Page.PREVIEW, "运行工作流", "workflow"),
+                    (Page.PREVIEW_BATCH, "批量任务", "tasks"),
+                ]
+            )
+        links.extend(
+            [
+                (Page.SETTINGS, "连接设置", "settings"),
+                (Page.UPDATES, "软件更新", "updates"),
+            ]
+        )
+        for section, name, glyph in links:
+            if section == Page.SETTINGS:
+                sidebar.addSpacing(9)
+                sidebar.addWidget(self._divider())
+                sidebar.addSpacing(9)
+            tab = button("  " + name)
+            tab.setAccessibleName(name)
+            symbol = icon(glyph)
+            symbol.addPixmap(icon(glyph, "#2d50ed").pixmap(96, 96), QIcon.Mode.Normal, QIcon.State.On)
+            tab.setIcon(symbol)
+            tab.setIconSize(QSize(18, 18))
             tab.setCheckable(True)
-            self.navigation.addButton(tab, idx)
+            self.navigation.addButton(tab, section)
             sidebar.addWidget(tab)
         sidebar.addStretch()
         self.hub_status = label("连接中")
@@ -208,89 +171,102 @@ class Desktop(QMainWindow):
             ("更新源", self.source_status),
         ]:
             line(sidebar, label(text), None, item)
-        sidebar.addSpacing(14)
-        separator = QFrame()
-        separator.setObjectName("divider")
-        separator.setFixedHeight(1)
-        sidebar.addWidget(separator)
+        sidebar.addSpacing(12)
+        sidebar.addWidget(self._divider())
         sidebar.addSpacing(10)
         self.alias_label = label("", "device")
         sidebar.addWidget(self.alias_label)
         sidebar.addWidget(label(f"客户端    v{APP_VERSION}"))
+
         self._environments()
         self._settings(profile)
         self._updates()
-        self.workflow_body = self._page(
-            "运行工作流",
-            "在所选环境中启动只读 Automa 预览。只填写内置表单，不提交数据。",
-            scroll=True,
-        )
-        self.batch_body = self._page(
-            "批量任务",
-            "每行一项预览任务，同一环境按行执行。登录总控后同步进度，不上传表格和环境 ID。",
-            scroll=True,
-        )
-        self.ads_body = self._page(
-            "Google Ads",
-            "选择已发布的开户工作流。每项任务独立授权，审核查询最长等待 5 分钟。",
-            scroll=True,
-        )
+        self.ads_body = self._page(Page.ADS, scroll=True)
+        if preview:
+            self.workflow_body = self._page(
+                Page.PREVIEW,
+                "运行工作流",
+                "只读 Automa 演示，预览内置表单。",
+                scroll=True,
+            )
+            self.batch_body = self._page(
+                Page.PREVIEW_BATCH,
+                "批量任务",
+                "每行一项预览任务，同一环境按行执行。",
+                scroll=True,
+            )
         self.navigation.idClicked.connect(self.show_page)
-        self.show_page(0)
+        self.show_page(Page.ENVIRONMENTS)
 
-    def show_page(self, index: int):
-        self.navigation.button(index).setChecked(True)
-        self.pages.setCurrentIndex(index)
+    @staticmethod
+    def _divider():
+        separator = QFrame()
+        separator.setObjectName("divider")
+        separator.setFixedHeight(1)
+        return separator
 
-    def _page(self, title, note, *, scroll=False):
+    @property
+    def current_page(self):
+        return self.navigation.checkedId()
+
+    def show_page(self, section: Page):
+        self.navigation.button(section).setChecked(True)
+        self.pages.setCurrentWidget(self._page_widgets[section])
+
+    def _page(self, section, title="", note="", *, scroll=False):
         body = QWidget()
         body.setObjectName("content")
         if scroll:
             area = QScrollArea()
             area.setWidgetResizable(True)
             area.setWidget(body)
-            self.pages.addWidget(area)
+            self._page_widgets[section] = area
         else:
-            self.pages.addWidget(body)
+            self._page_widgets[section] = body
+        self.pages.addWidget(self._page_widgets[section])
         box = QVBoxLayout(body)
-        box.setContentsMargins(30, 26, 30, 24)
-        box.setSpacing(14)
-        box.addWidget(label(title, "heading"))
-        box.addWidget(label(note, "muted", True))
-        box.addSpacing(2)
+        box.setContentsMargins(28, 24, 28, 22)
+        box.setSpacing(16)
+        if title:
+            box.addWidget(label(title, "heading"))
+        if note:
+            box.addWidget(label(note, "muted", True))
         return box
 
     def _environments(self):
-        body = self._page("浏览器环境", "自动读取本机 Hubstudio 中可用的环境，每 5 秒更新状态。")
+        body = self._page(Page.ENVIRONMENTS)
+        self.summary = label("", "count")
+        self.summary.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.hub_note = label("", "feedback", True)
-        self.refresh_button = button("  刷新列表", True)
-        self.refresh_button.setIcon(icon("refresh", "white"))
-        self.search = input_box("搜索名称或环境 ID")
+        self.last_refresh = label("正在获取环境列表…", "muted")
+        self.refresh_button = button("  刷新列表")
+        self.refresh_button.setIcon(icon("refresh"))
+        line(body, label("浏览器环境", "heading"), self.summary, None, self.refresh_button)
+        self.group_filter = FilterButton("全部分组")
+        self.status_filter = FilterButton("全部状态")
+        self.status_filter.set_options(
+            ["已关闭", "已打开", "使用中", "启动中", "关闭中", "需检查", "未知"]
+        )
+        self.search = input_box("搜索名称、ID、标签、IP 或备注")
+        self.search.setAccessibleName("搜索浏览器环境")
+        self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
-        self.search.setMaximumWidth(270)
-        self.summary = label("正在读取列表", "title")
-        grid = card(body)
-        line(grid, self.summary, None, self.search, self.refresh_button)
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["环境名称", "环境 ID", "状态", "说明", "操作"])
-        self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(57)
-        self.table.setShowGrid(False)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        header = self.table.horizontalHeader()
-        header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        for idx, width in [(1, 116), (2, 100), (4, 93)]:
-            header.setSectionResizeMode(idx, QHeaderView.ResizeMode.Fixed)
-            header.resizeSection(idx, width)
-        for idx in (0, 3):
-            header.setSectionResizeMode(idx, QHeaderView.ResizeMode.Stretch)
-        grid.addWidget(self.table, 1)
+        self.search.setMaximumWidth(298)
+        self.search.setMinimumWidth(176)
+        controls = QHBoxLayout()
+        controls.setSpacing(10)
+        controls.addWidget(self.group_filter)
+        controls.addWidget(self.status_filter)
+        controls.addStretch()
+        controls.addWidget(self.search, 1)
+        body.addLayout(controls)
+        self.table = EnvironmentTable()
+        body.addWidget(self.table, 1)
         self.empty = QWidget()
         stack = QVBoxLayout(self.empty)
         stack.addStretch()
         symbol = label()
-        symbol.setPixmap(icon("env", "#68a69f").pixmap(38, 38))
+        symbol.setPixmap(icon("env", "#617ae7").pixmap(38, 38))
         stack.addWidget(symbol, alignment=Qt.AlignmentFlag.AlignCenter)
         stack.addSpacing(8)
         self.empty_title = label("", "title", True)
@@ -305,64 +281,32 @@ class Desktop(QMainWindow):
         stack.addSpacing(8)
         stack.addWidget(self.loading, alignment=Qt.AlignmentFlag.AlignCenter)
         stack.addStretch()
-        grid.addWidget(self.empty, 1)
-        grid.addWidget(self.hub_note)
-        self.last_refresh = label("正在获取环境列表…", "muted")
-        body.addWidget(self.last_refresh)
-        self._visible_rows = []
-        self._controls = []
-        self._rows_busy = False
+        body.addWidget(self.empty, 1)
+        line(body, self.hub_note, None, self.last_refresh)
 
-    def display_rows(self, rows, title, detail, on_action, busy=False):
+    def display_rows(self, rows, title, detail, busy):
         text = self.search.text().strip().casefold()
-        visible = [r for r in rows if text in r.name.casefold() or text in r.code.casefold()]
+        self.group_filter.set_options(sorted({r.details.group for r in rows}))
+        group, state = self.group_filter.value, self.status_filter.value
+        visible = [
+            row
+            for row in rows
+            if (group is None or row.details.group == group)
+            and (state is None or row.state == state)
+            and (not text or matches(row, text))
+        ]
         self.table.setVisible(bool(visible))
         self.empty.setVisible(not visible)
         self.empty_title.setText("没有匹配的环境" if rows else title)
-        self.empty_note.setText("请换个名称或环境 ID 搜索。" if rows else detail)
-        count = f"匹配环境   {len(visible)} / {len(rows)}" if text else f"全部环境   {len(rows)}"
-        self.summary.setText("环境列表" if busy and not rows else count)
-
-        # A normal poll should preserve scroll position, keyboard focus and row controls.
-        # Replace only rows whose content or action changed.
-        if visible != self._visible_rows:
-            self.table.setRowCount(len(visible))
-            self._controls = self._controls[: len(visible)]
-            for idx, row in enumerate(visible):
-                if idx < len(self._visible_rows) and row == self._visible_rows[idx]:
-                    continue
-                for col, value in enumerate((row.name, row.code, "●  " + row.state, row.reason)):
-                    item = QTableWidgetItem(value)
-                    item.setToolTip("<p>" + escape(value) + "</p>")
-                    if col == 2:
-                        color = {"已打开": "#087a70", "已关闭": "#627589", "使用中": "#3462a2"}
-                        item.setForeground(QColor(color.get(row.state, "#ae631b")))
-                    elif col in (1, 3):
-                        item.setForeground(QColor("#51697e"))
-                    self.table.setItem(idx, col, item)
-                cell = QWidget()
-                layout = QHBoxLayout(cell)
-                layout.setContentsMargins(8, 10, 8, 10)
-                action = button(row.action or "不可用")
-                action.setObjectName("row")
-                action.setToolTip(row.reason)
-                action.setAccessibleName((row.action or "不可用") + " " + row.name)
-                action.clicked.connect(lambda checked=False, item=row: on_action(item))
-                layout.addWidget(action)
-                self.table.setCellWidget(idx, 4, cell)
-                if idx < len(self._controls):
-                    self._controls[idx] = action
-                else:
-                    self._controls.append(action)
-        if visible != self._visible_rows or busy != self._rows_busy:
-            for row, control in zip(visible, self._controls):
-                control.setEnabled(bool(row.action) and not busy)
-        self._visible_rows = visible
-        self._rows_busy = busy
+        self.empty_note.setText("请更换关键词或筛选条件。" if rows else detail)
+        filtered = text or group is not None or state is not None
+        self.summary.setText(f"{len(visible)} / {len(rows)}" if filtered else str(len(rows)))
+        self.summary.setVisible(bool(rows))
+        self.table.display(visible, busy)
 
     def _settings(self, profile):
         body = self._page(
-            "连接设置", "登录总控后可以上报设备状态、接收软件更新。Hubstudio 可独立使用。", scroll=True
+            Page.SETTINGS, "连接设置", "登录后同步本机状态和任务进度，接收软件更新。", scroll=True
         )
         account = card(body)
         self.member = label("", "muted")
@@ -392,13 +336,15 @@ class Desktop(QMainWindow):
 
         identity = card(body)
         self.heartbeat_note = label("", "muted", True)
+        self.heartbeat_note.setMinimumWidth(145)
+        self.heartbeat_note.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         line(identity, label("本机信息", "title"), None, self.heartbeat_note)
         self.device_id = label("", "muted")
         self.device_id.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         line(identity, label("设备 ID", "muted"), self.device_id, None)
         identity.addWidget(
             label(
-                "登录后，每 15 秒上报心跳、资源和任务数量。任务步骤单独同步，表单值只在本机使用。",
+                "每 15 秒上报心跳、资源和任务数量。表单内容仅保存在本机。",
                 "muted",
                 True,
             )
@@ -449,13 +395,16 @@ class Desktop(QMainWindow):
         self.source_status.setText("检查中" if signed_in else "未登录")
         alias = profile.alias if signed_in else "本机设备"
         self.alias_label.setText(
-            self.alias_label.fontMetrics().elidedText(alias, Qt.TextElideMode.ElideRight, 155)
+            self.alias_label.fontMetrics().elidedText(alias, Qt.TextElideMode.ElideRight, 154)
         )
         self.alias_label.setToolTip(escape(alias))
 
     def _updates(self):
         body = self._page(
-            "软件更新", "客户端启动和恢复联网时检查更新，运行期间约每 6 小时检查一次。", scroll=True
+            Page.UPDATES,
+            "软件更新",
+            "启动和恢复联网时自动检查，运行期间每 6 小时检查一次。",
+            scroll=True,
         )
         panel = card(body)
         self.check_button = button("检查更新", True)

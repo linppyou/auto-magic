@@ -74,7 +74,7 @@ def main() -> int:
             if (root / "updates" / "switch.json").exists():
                 raise storage.ClientError("有尚未完成的更新，请通过 Auto Magic 启动器恢复。")
             storage.initialize(root)
-            window = Window(root)
+            window = Window(root, preview="--preview" in sys.argv)
             window.setWindowIcon(application.windowIcon())
             window.show()
             window.start()

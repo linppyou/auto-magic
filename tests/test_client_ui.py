@@ -12,7 +12,7 @@ import pytest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit, QMessageBox, QPushButton
 
 from client import reporting, storage, updater
-from client.hubstudio.api import Row
+from client.hubstudio.api import EnvironmentDetails, Row
 from client.ui import Window
 from client.version import APP_VERSION
 
@@ -143,6 +143,12 @@ def test_local_controls_with_no_account(qt, tmp_path, monkeypatch):
         settle(qt, window)
         assert requests == [{"manual": False, "reload": True}]
         assert window.pages.currentIndex() == 0 and window.hub_status.text() == "已连接"
+        assert [b.text().strip() for b in window.navigation.buttons()] == [
+            "浏览器环境",
+            "Google Ads",
+            "连接设置",
+            "软件更新",
+        ]
         assert set(window.findChildren(QLineEdit)) == {
             window.search,
             window.server,
@@ -164,6 +170,53 @@ def test_local_controls_with_no_account(qt, tmp_path, monkeypatch):
         assert closed == ["23"]
         window.search.setText("禁用")
         assert window.table.rowCount() == 1
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_environment_filters_match_details_and_bind_the_right_action(qt, tmp_path, monkeypatch):
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    rows = [
+        Row("1001", "旧环境", "已关闭", "", "打开"),
+        Row(
+            "1002",
+            "共享",
+            "已关闭",
+            "",
+            "打开",
+            EnvironmentDetails(
+                group="投放",
+                serial="567",
+                remark="核对资料",
+                labels=("Blue",),
+                ip="192.0.2.1",
+            ),
+        ),
+    ]
+    opened = []
+    monkeypatch.setattr(window.hub, "refresh", lambda **kwargs: rows)
+    monkeypatch.setattr(window.hub, "open", lambda code: opened.append(code) or "已打开")
+    try:
+        window.show()
+        window.start()
+        settle(qt, window)
+        for term in ["投放", "567", "核对", "blue", "192.0.2"]:
+            window.search.setText(term)
+            assert window.table.rows == rows[1:]
+        window.search.clear()
+        group = next(a for a in window.group_filter.menu().actions() if a.data() == "投放")
+        group.trigger()
+        assert window.table.rows == rows[1:]
+        window.table.cellWidget(0, 4).findChild(QPushButton).click()
+        settle(qt, window)
+        assert opened == ["1002"]
+        assert window.group_filter.value == "投放"
+        window.search.setText("旧环境")
+        assert window.empty.isVisible() and not window.table.isVisible()
+        window.group_filter.menu().actions()[0].trigger()
+        assert window.table.rows == rows[:1]
     finally:
         window.shutdown()
         window.close()

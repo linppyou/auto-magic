@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { ElButton, ElDialog, ElInput, ElMessage, ElPagination } from 'element-plus'
-import { RefreshCw, TriangleAlert, UserRoundPlus, UsersRound } from '@lucide/vue'
-import { api, ApiError, messageOf, stamp, user, type User } from './api'
+import { TriangleAlert, UserRoundPlus, UsersRound } from '@lucide/vue'
+import { api, ApiError, messageOf, user, type User } from './api'
+import ListHeader from './ListHeader.vue'
 import { useList } from './useList'
 
 interface Account {
@@ -50,16 +51,9 @@ async function createUser() {
 </script>
 
 <template>
-  <div class="page-heading">
-    <div>
-      <h1>用户管理<span v-if="data" class="count">{{ data.total }}</span></h1>
-      <p v-if="refreshed">上次刷新 {{ stamp(refreshed) }} · 每 10 秒自动刷新</p>
-    </div>
-    <div class="actions">
-      <ElButton :loading="loading" @click="refresh"><RefreshCw v-if="!loading" />刷新</ElButton>
-      <ElButton type="primary" @click="creating = true"><UserRoundPlus />新建用户</ElButton>
-    </div>
-  </div>
+  <ListHeader title="用户管理" :count="data?.total" :loading="loading" :refreshed="refreshed" @refresh="refresh">
+    <ElButton type="primary" @click="creating = true"><UserRoundPlus />新建用户</ElButton>
+  </ListHeader>
   <div v-if="error" class="warning" role="alert">
     <TriangleAlert /> {{ data ? '暂时无法刷新，已保留上次数据' : '用户加载失败' }} · {{ error }}
   </div>
@@ -116,7 +110,7 @@ async function createUser() {
 
 <style scoped>
 .identity b { min-width: 0; overflow-wrap: anywhere }
-@media (min-width: 761px) {
+@container (width > 960px) {
   th:first-child { width: 50% }
   th:last-child, td:last-child { text-align: left }
 }
