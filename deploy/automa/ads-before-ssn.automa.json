@@ -1,0 +1,253 @@
+{
+  "name": "Ads 开户 · SSN 入口",
+  "description": "首次开户流程图，供查看和编辑。",
+  "version": "1.29.12",
+  "extVersion": "1.29.12",
+  "icon": "riFlowChart",
+  "isDisabled": true,
+  "globalData": "{}",
+  "table": [],
+  "settings": {
+    "publicId": "",
+    "execContext": "background",
+    "onError": "stop-workflow",
+    "restartTimes": 0,
+    "saveLog": false,
+    "reuseLastState": false,
+    "notification": false,
+    "debugMode": false,
+    "executedBlockOnWeb": false
+  },
+  "drawflow": {
+    "nodes": [
+      {
+        "id": "trigger",
+        "type": "BlockBasic",
+        "label": "trigger",
+        "position": {
+          "x": 98,
+          "y": 315
+        },
+        "data": {
+          "description": "01 任务参数",
+          "type": "manual",
+          "parameters": []
+        },
+        "style": {
+          "fontSize": "10px"
+        }
+      },
+      {
+        "id": "ads-target",
+        "type": "BlockBasic",
+        "label": "ads-target",
+        "position": {
+          "x": 498,
+          "y": 315
+        },
+        "data": {
+          "description": "02 核对账号"
+        },
+        "style": {
+          "fontSize": "10px"
+        }
+      },
+      {
+        "id": "ads-business",
+        "type": "BlockBasic",
+        "label": "ads-business",
+        "position": {
+          "x": 898,
+          "y": 315
+        },
+        "data": {
+          "description": "03 仅开户"
+        },
+        "style": {
+          "fontSize": "10px"
+        }
+      },
+      {
+        "id": "ads-settings",
+        "type": "BlockBasic",
+        "label": "ads-settings",
+        "position": {
+          "x": 98,
+          "y": 456
+        },
+        "data": {
+          "description": "04 账号设置"
+        },
+        "style": {
+          "fontSize": "10px"
+        }
+      },
+      {
+        "id": "ads-billing",
+        "type": "BlockBasic",
+        "label": "ads-billing",
+        "position": {
+          "x": 498,
+          "y": 456
+        },
+        "data": {
+          "description": "05 账单回执"
+        },
+        "style": {
+          "fontSize": "10px"
+        }
+      },
+      {
+        "id": "ads-verification",
+        "type": "BlockBasic",
+        "label": "ads-verification",
+        "position": {
+          "x": 898,
+          "y": 456
+        },
+        "data": {
+          "description": "06 验证入口"
+        },
+        "style": {
+          "fontSize": "10px"
+        }
+      },
+      {
+        "id": "note-environment",
+        "type": "BlockNote",
+        "label": "note",
+        "position": {
+          "x": 18,
+          "y": 16
+        },
+        "data": {
+          "color": "indigo",
+          "width": 320,
+          "height": 204,
+          "fontSize": "medium",
+          "note": "01  ·  环境与任务模式\n\n本次选用已有环境。\n新建环境取回 ID 后汇入主线。\n按任务传入邮箱、网站和模式。\n有多个账号时，核对目标 CID。\n本图记录首次开户路径。"
+        }
+      },
+      {
+        "id": "note-target",
+        "type": "BlockNote",
+        "label": "note",
+        "position": {
+          "x": 418,
+          "y": 16
+        },
+        "data": {
+          "color": "sky",
+          "width": 320,
+          "height": 204,
+          "fontSize": "medium",
+          "note": "02  ·  Gmail 与 Google Ads\n\n通过临时测试扩展完成登录。\n核对邮箱，切换英文并复核。\n从九宫格打开 Google Ads。\n确认账号及英文界面。"
+        }
+      },
+      {
+        "id": "note-business",
+        "type": "BlockNote",
+        "label": "note",
+        "position": {
+          "x": 818,
+          "y": 16
+        },
+        "data": {
+          "color": "sky",
+          "width": 320,
+          "height": 204,
+          "fontSize": "medium",
+          "note": "03  ·  仅开设账号\n\n网站取自 params.website_url。\n清空自动描述和产品标签。\n取消图片来源网页的勾选。\n跳过账号关联，在目标页选择\nSet up an account only。"
+        }
+      },
+      {
+        "id": "note-settings",
+        "type": "BlockNote",
+        "label": "note",
+        "position": {
+          "x": 18,
+          "y": 557
+        },
+        "data": {
+          "color": "sky",
+          "width": 320,
+          "height": 204,
+          "fontSize": "medium",
+          "note": "04  ·  确认账号设置\n\n账单国家　United States\n时区　　　Los Angeles Time\n货币　　　USD\n核对三项后继续至账单页。"
+        }
+      },
+      {
+        "id": "note-billing",
+        "type": "BlockNote",
+        "label": "note",
+        "position": {
+          "x": 418,
+          "y": 557
+        },
+        "data": {
+          "color": "green",
+          "width": 320,
+          "height": 204,
+          "fontSize": "medium",
+          "note": "05  ·  账单与账号回执\n\n本次借助临时脚本处理账单。\n卡片已保存，顾问联系选 No。\n同一 CID 已能进入 Ads 后台。\n银行预授权结果尚未核实。"
+        }
+      },
+      {
+        "id": "note-boundary",
+        "type": "BlockNote",
+        "label": "note",
+        "position": {
+          "x": 818,
+          "y": 557
+        },
+        "data": {
+          "color": "amber",
+          "width": 320,
+          "height": 204,
+          "fontSize": "medium",
+          "note": "06  ·  身份验证入口\n\n欧盟政治广告声明已完成。\n用户手动继续了组织问卷。\n披露姓名与证件姓名不一致。\n付款方声明的结果仍待核对。\n止于 Confirm your SSN number。"
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "e1",
+        "source": "trigger",
+        "sourceHandle": "trigger-output-1",
+        "target": "ads-target",
+        "targetHandle": "ads-target-input-1"
+      },
+      {
+        "id": "e2",
+        "source": "ads-target",
+        "sourceHandle": "ads-target-output-1",
+        "target": "ads-business",
+        "targetHandle": "ads-business-input-1"
+      },
+      {
+        "id": "e3",
+        "source": "ads-business",
+        "sourceHandle": "ads-business-output-1",
+        "target": "ads-settings",
+        "targetHandle": "ads-settings-input-1"
+      },
+      {
+        "id": "e4",
+        "source": "ads-settings",
+        "sourceHandle": "ads-settings-output-1",
+        "target": "ads-billing",
+        "targetHandle": "ads-billing-input-1"
+      },
+      {
+        "id": "e5",
+        "source": "ads-billing",
+        "sourceHandle": "ads-billing-output-1",
+        "target": "ads-verification",
+        "targetHandle": "ads-verification-input-1"
+      }
+    ],
+    "zoom": 0.57,
+    "x": 11,
+    "y": 107
+  }
+}

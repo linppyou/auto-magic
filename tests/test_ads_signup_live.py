@@ -4,6 +4,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from test_ads import TARGET, request
@@ -23,15 +24,17 @@ SITE = """
 <header><account-ids style="display:none">
   <div class="account-info" title="123-456-7890 Ads">Account</div>
   <div class="email">member@example.test</div></account-ids></header>
+<awsm-breadcrumbs><div role="button" id="breadcrumbs">Create your first campaign</div></awsm-breadcrumbs>
 <main></main>
 <script>
 const pages = {
-  business: '<h1>Tell us about your business</h1><label>Website URL<input type="url"></label><button>Next</button>',
-  review: '<section><h2>Describe what makes your business unique</h2><textarea>Delete</textarea></section>' +
-    '<section><h2>What specific products or services are you advertising in this campaign?</h2>' +
-    '<input value="delete"><material-chip>Product<button aria-label="Remove Product">×</button></material-chip></section>' +
+  business: '<h1>About your business</h1><label>Enter your business name (optional)<input type="text"></label>' +
+    '<label>Enter a web page URL*<input id="website" type="text"></label><button>Next</button>',
+  review: '<business-insights-view><div><h2>Describe what makes your business unique</h2><textarea>Delete</textarea>' +
+    '<h2>What specific products or services are you advertising in this campaign?</h2>' +
+    '<input value="delete"><material-chip>Product<button aria-label="Remove Product">×</button></material-chip>' +
     '<section><h2>Select web pages to get relevant image suggestions for your ads</h2>' +
-    '<input type="checkbox" checked><input type="checkbox" checked></section>' +
+    '<input type="checkbox" checked><input type="checkbox" checked></section></div></business-insights-view>' +
     '<input id="unrelated" type="checkbox" checked><button>Next</button>',
   link: '<h2>Link more accounts</h2><button>Skip</button><button>Next</button>',
   goal: '<h2>Choose a goal</h2><button>Set up an account only</button>',
@@ -53,6 +56,7 @@ const pages = {
 };
 const main = document.querySelector('main');
 window.steps = [];
+document.querySelector('#breadcrumbs').onclick = () => window.steps.push(['breadcrumbs', false]);
 window.render = key => {
   main.innerHTML = pages[key];
   if (key === 'verification') history.replaceState({}, '', '/aw/policy/account');
@@ -64,7 +68,8 @@ window.render = key => {
     }
     if (target.tagName !== 'BUTTON') return;
     let ok = true;
-    if (key==='business') ok=main.querySelector('input').value==='https://test.com/';
+    if (key==='business') ok=main.querySelector('#website').value==='https://test.com/'
+      && !main.querySelector('input').value;
     if (key==='review') ok=!main.querySelector('textarea').value && !main.querySelector('input').value
       && !main.querySelector('material-chip') && !main.querySelector('section :checked') && main.querySelector('#unrelated').checked;
     if (key==='link') ok=target.innerText==='Skip';
@@ -230,6 +235,42 @@ def test_editor_export_and_draft_parameters(chromium):
     assert TARGET["email"] not in stored
 
 
+def test_editor_upgrade_preserves_draft_and_adds_disabled_guide(chromium):
+    from playwright.sync_api import expect
+
+    context, bridge = chromium
+    launcher = context.new_page()
+    launcher.goto(f"chrome-extension://{bundle.EXTENSION_ID}/auto-magic.html")
+    diagram = Path("deploy/automa/ads-before-ssn.automa.json").read_bytes()
+    with context.expect_page() as opened:
+        launcher.get_by_role("link", name="开户流程图", exact=False).click()
+    guide = opened.value
+    expect(guide.locator("nav .step")).to_have_count(6)
+    guide.locator('a[href="#s06"]').click()
+    expect(guide.locator('a[href="#s06"]')).to_have_attribute("aria-current", "true")
+    with guide.expect_download() as download:
+        guide.get_by_role("link", name="下载 Automa 画布").click()
+    assert download.value.path().read_bytes() == diagram
+    read_flows = "async () => Object.values((await chrome.storage.local.get('workflows')).workflows)"
+    template = json.loads(Path("deploy/automa/extension/ads-onboarding.automa.json").read_bytes())
+    template.update(id="auto-magic-ads-signup", name="已编辑的开户草稿")
+    launcher.evaluate(
+        "workflow => chrome.storage.local.set({ workflows: { [workflow.id]: workflow } })", template
+    )
+    bridge.send("admin", environment="10001")
+    flows = launcher.evaluate(read_flows)
+    assert len(flows) == 2
+    assert next(f for f in flows if f["id"] == template["id"]) == template
+    chart = next(f for f in flows if f["id"] == "auto-magic-ads-before-ssn")
+    assert chart["isDisabled"] is True and chart["drawflow"] == json.loads(diagram)["drawflow"]
+    with pytest.raises(ValueError):
+        normalize_graph(chart)
+    chart["name"] = "编辑后的流程图"
+    launcher.evaluate("flows => chrome.storage.local.set({workflows: flows})", flows)
+    bridge.send("admin", environment="10001")
+    assert launcher.evaluate(read_flows) == flows
+
+
 def test_only_check_and_recheck_identity_before_action(chromium):
     context, bridge = chromium
     page, tab = prepared_tab(context)
@@ -250,7 +291,7 @@ def test_only_check_and_recheck_identity_before_action(chromium):
             },
         )
         assert result["error"] == expected
-        assert page.locator("main input").input_value() == ""
+        assert page.locator("#website").input_value() == ""
 
 
 def test_framed_payment_requires_bound_parent_and_single_grant(chromium):

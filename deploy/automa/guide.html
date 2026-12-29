@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src @@SCRIPTS@@; base-uri 'none'; form-action 'none'">
+<title>Google Ads 开户流程 | Auto Magic</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#1a2b42;--muted:#52657a;--edge:#dfe6ee;--blue:#254ecf;--soft:#eff4ff;--paper:#fff;--fog:#f5f7fa;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+html{scroll-behavior:smooth;scroll-padding:98px 0 0}
+body{margin:0;color:var(--ink);background:var(--fog);font:15px/1.72 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+a{text-decoration:none;color:inherit}
+a:focus-visible,button:focus-visible{outline:3px solid #5f80fa;outline-offset:3px}
+.container{width:min(1128px,calc(100% - 74px));margin:auto}
+header{position:sticky;top:0;z-index:2;background:rgba(255,255,255,.98);border-bottom:1px solid var(--edge)}
+header .container,.brand,.download,.title,h2,.actions{display:flex;align-items:center}
+header .container{justify-content:space-between;min-height:72px}
+.brand{gap:11px;font-weight:700;letter-spacing:-.5px;font-size:20px}
+.brand small{border-left:1px solid #cdd6e2;padding-left:16px;color:var(--muted);margin-left:7px;font-size:14px;letter-spacing:.1px;font-weight:500}
+.logo{color:var(--blue);width:30px;height:30px}
+.actions{gap:12px}
+.download,button{font:inherit;font-size:14px;font-weight:600;cursor:pointer;background:white;border:1px solid var(--edge);border-radius:9px;padding:8px 15px;color:var(--ink)}
+.download{gap:8px;background:var(--blue);color:white;border-color:var(--blue)}
+.download:hover{background:#1e3da0}
+button:hover{background:#eff4ff}
+main{padding:39px 0 70px}
+.lead{margin-bottom:29px}
+h1{font-size:clamp(28px,3.1vw,38px);font-weight:700;line-height:1.3;margin:0 0 13px;letter-spacing:-1px}
+h1 span{color:var(--muted);font-size:.59em;font-weight:500;letter-spacing:0;margin-left:1em}
+.lead p{margin:0;color:var(--muted);font-size:15.5px;max-width:85ch}
+.layout{display:grid;align-items:start;grid-template-columns:272px minmax(0,1fr);gap:29px}
+nav{position:sticky;top:95px;padding:15px 13px 12px;background:white;border:1px solid var(--edge);border-radius:15px}
+nav h3{font-size:13px;font-weight:600;color:#617386;margin:2px 13px 10px}
+.step{display:grid;grid-template-columns:34px 1fr;gap:11px;align-items:center;position:relative;line-height:1.5;padding:11px 13px;font-weight:600;border-radius:10px}
+.step small{display:block;font:400 12px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#5a7087;margin-top:3px}
+.disc{border:1px solid #c7d1dc;display:grid;place-items:center;border-radius:100%;font:600 12px/1 var(--mono);background:white;width:31px;height:31px;position:relative;z-index:1;color:#465d74}
+.step:not(:nth-of-type(6))::after{position:absolute;content:"";left:28px;bottom:-17px;height:34px;border-left:1px solid #cad6e3;z-index:1}
+.step:hover,.extra:hover{background:#f5f7fb}
+nav [aria-current=true]{background:var(--soft);color:var(--blue)}
+[aria-current=true] .disc{background:var(--blue);color:white;border-color:var(--blue)}
+.extra{font-size:14px;color:var(--muted);display:block;padding:7px 14px;border-radius:7px}
+.step:nth-of-type(6){margin-bottom:15px}
+.card{background:var(--paper);border-radius:15px;padding:24px 29px 20px;border:1px solid var(--edge);margin-bottom:16px;overflow:hidden}
+.title{gap:16px;justify-content:space-between;flex-wrap:wrap}
+h2{gap:12px;font-size:21px;line-height:1.55;font-weight:650;letter-spacing:-.25px;margin:0}
+h2 span{color:var(--blue);font:600 17px/1.2 var(--mono)}
+.badge{background:#eef4f8;color:#44607a;font-size:12px;font-weight:500;padding:3px 10px;border-radius:6px}
+.card p{margin:13px 0 16px;color:#354a61}
+.evidence{display:flex;align-items:baseline;gap:14px;background:#edf8f5;color:#1e564e;border-radius:8px;padding:11px 14px;font-size:14px}
+.evidence b{font-weight:600;flex-shrink:0}
+#s06 .badge,#s06 .evidence{color:#855119;background:#fff5e5}
+#s06 h2 span{color:#9a6416}
+.id{font:12px/1.45 var(--mono);color:#63768b;padding-top:13px}
+#inputs,#scope{margin-top:25px}
+dl{margin:16px 0}
+.pair{border-top:1px solid #e6ebf0;display:grid;grid-template-columns:210px minmax(0,1fr);gap:16px;padding:12px 0}
+dt{font-weight:600}
+dd{margin:0;color:#40556c;font-size:14px}
+code{font:500 13px/1.6 var(--mono);background:#f2f5fa;border-radius:4px;padding:2px 4px;color:#2d5179}
+aside{background:#f0f5ff;padding:14px 16px;border-radius:9px;font-size:14px;color:#284674}
+aside strong{display:block;margin-bottom:3px}
+#scope .pair{grid-template-columns:112px minmax(0,1fr)}
+.card .instructions{border-top:1px solid var(--edge);padding-top:15px;font-size:14px;margin-bottom:0}
+@media(max-height:720px) and (min-width:901px){nav{position:static}}
+@media(max-width:900px){
+  .container{width:calc(100% - 36px)}
+  .layout{grid-template-columns:1fr;gap:16px}
+  nav{position:static;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px}
+  nav h3{grid-column:1/-1;margin-bottom:4px}
+  .step{padding:9px;grid-template-columns:25px minmax(0,1fr);gap:8px;font-size:14px}
+  .disc{width:25px;height:25px;font-size:11px}
+  .step:after,.step small{display:none}
+  .step:nth-of-type(6){margin-bottom:0}
+  .card{padding:21px}
+  .brand small{display:none}
+  .pair,#scope .pair{grid-template-columns:1fr;gap:6px}
+}
+@media(max-width:590px){
+  html{scroll-padding-top:80px}
+  header .container{min-height:60px}
+  .brand{font-size:17px;gap:7px}
+  .logo{width:23px;height:23px}
+  .actions button{display:none}
+  .download{font-size:13px;padding:7px 11px}
+  main{padding:22px 0 24px}
+  .lead{margin-bottom:17px}
+  .lead p{font-size:14px}
+  .lead h1 span{display:block;margin:6px 0 0;letter-spacing:.1px;font-size:16px}
+  .title{gap:7px}
+  h2{font-size:19px}
+  nav{padding:9px}
+  .evidence{display:block}
+  .evidence b{display:block;margin-bottom:3px}
+  .step{padding:9px 5px;font-size:13px}
+  .card{padding:18px 16px}
+}
+@media print{header,nav{display:none}main{padding:0}.container{width:100%}.layout{display:block}.card{break-inside:avoid}.lead{margin:0 0 10px}body{font-size:13px;background:white}.card{padding:14px 20px;margin-bottom:10px}.evidence{border:1px solid #bedcd3}.card p{margin:6px 0}.id{padding-top:5px}h1{font-size:23px}h2{font-size:17px}#inputs,#scope{break-inside:auto}.pair{break-inside:avoid}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+<header><div class="container">
+  <div class="brand"><svg aria-hidden="true" class="logo" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3"><rect x="3" y="3" width="10" height="10" rx="3"/><rect x="19" y="19" width="10" height="10" rx="3"/><path d="M13 8h8a3 3 0 0 1 3 3v8M19 24h-8a3 3 0 0 1-3-3v-8"/></svg>Auto Magic<small>Automa 工作流</small></div>
+  <div class="actions"><button type="button" id="print">打印</button>
+    <a id="download" class="download" download="ads-before-ssn.automa.json" href="@@DOWNLOAD@@">
+      <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 10l5 5 5-5M4 16v4h16v-4"/></svg>下载 Automa 画布</a>
+  </div>
+</div></header>
+<main class="container">
+  <div class="lead"><h1>Google Ads 开户流程<span>截至身份验证入口</span></h1><p>@@LEAD@@</p></div>
+  <div class="layout"><nav aria-label="页面目录"><h3>本次路径</h3>@@STEPS@@</nav>
+    <div>@@CARDS@@
+    <section id="inputs" class="card"><h2>任务参数与分支</h2><dl>@@PARAMS@@</dl><aside><strong>另一个入口</strong>@@BRANCH@@</aside></section>
+    <section id="scope" class="card"><h2>版本与实现</h2><dl>@@CODE@@</dl><p class="instructions"><b>查看画布</b>　通过客户端的「管理员调试」进入 Automa，在工作流列表打开「Ads 开户 · SSN 入口」。也可下载 JSON 后导入副本。画布默认停用，供编辑与复盘。总控发布使用原七节点模板。</p></section>
+  </div></div>
+</main>
+@@SCRIPT@@
+</html>

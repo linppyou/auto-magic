@@ -14,6 +14,7 @@ const WORKSPACE_PATH = /^\/aw\/(?:campaigns|overview|accountoverview)\/?$/;
 const POLICY_PATH = /^\/aw\/policy\/account\/?$/;
 const TARGETS = /^\/(?:aw\/(?:signup(?:\/.*)?|policy\/account|campaigns|overview|accountoverview)|signup|nav\/selectaccount)?\/?$/;
 const SUBMIT = /^(?:Submit|Submit answer|提交|提交回答)$/i;
+const WEBSITE_FIELD = /^(?:Website URL|Enter (?:a )?(?:web ?page |website )?URL|网站网址)(?:\s*(?:\(required\)|\*))?$/i;
 const actionsUsed = new Set();
 
 // A read computes a single possible action without touching the page. Only the
@@ -79,7 +80,7 @@ function website(root, params) {
   if (!desired) return missing('website_url');
   const radio = find(root, RADIO, /^(?:A website|Your website|我的网站)(?:$|\s)/i);
   if (radio && !chosen(radio)) return click(radio);
-  const input = find(root, 'input', /^(?:Website URL|Enter (?:a )?(?:web ?page |website )?URL|网站网址)(?:\s*\(required\))?$/i)
+  const input = find(root, 'input', WEBSITE_FIELD)
     || one(all(radio?.parentElement || root, 'input[type=url],input[type=text]'));
   if (!input || input.type === 'password') return blocked('website-missing');
   if (normalizeWebsiteUrl(input.value) !== desired) return setValue(input, desired);
@@ -94,8 +95,11 @@ function review(root) {
     /^Select web pages to get relevant image suggestions for your ads$/i,
   ];
   const area = (index, selector) => section(root, fields[index], selector, fields.filter((_, i) => i !== index));
-  const description = area(0, 'textarea');
-  const products = area(1, 'input,' + CHIP);
+  // Some signup pages place description and products beneath one shared parent.
+  const insights = one(all(root, 'business-insights-view'));
+  const combined = insights && fields.every(label => find(insights, LABEL, label)) ? insights : null;
+  const description = area(0, 'textarea') || combined;
+  const products = area(1, 'input,' + CHIP) || combined;
   const pages = area(2, CHECKBOX + ',[aria-pressed]');
   const textarea = description && one(all(description, 'textarea'));
   const product = products && one(all(products, 'input[type=text],input:not([type]),input[type=search]'));
@@ -350,6 +354,12 @@ const TERMS = /^(?:I agree to the Google Ads Terms|I accept the Google Ads Terms
 const ACCOUNT_ONLY = /^(?:Set up an account only|Create an account without a campaign|创建不包含广告系列的账号)$/i;
 const TAG_LATER = /^(?:I'll do this later|Set up later|Do this later|稍后再做|以后再做)$/i;
 
+function introButton(root) {
+  return one(matches(root, BUTTON, /^Create your first campaign$/i).filter(element =>
+    element.closest('dialog[open],[aria-modal="true"],[role="dialog"],[role="alertdialog"]')
+    && !element.closest('awsm-breadcrumbs,nav,[role="navigation"],header,[role="banner"]')));
+}
+
 function classify(root, signup, policy) {
   const text = title(root);
   if (!text || /Analyzing your business website/i.test(text)) return 'loading';
@@ -358,7 +368,7 @@ function classify(root, signup, policy) {
   }
   if (signup) {
     if (button(root, /^Leave campaign creation$/i) && button(root, /^Cancel$/i)) return 'leave';
-    if (button(root, /^Create your first campaign$/i)) return 'intro';
+    if (introButton(root)) return 'intro';
     if (text.includes(BUSINESS_FIELDS.description) || text.includes(BUSINESS_FIELDS.products)
         || text.includes(BUSINESS_FIELDS.pages) || /What products or services is your business advertising/i.test(text)) {
       return 'review';
@@ -368,7 +378,7 @@ function classify(root, signup, policy) {
     if (button(root, ACCOUNT_ONLY)) return 'goal';
     if (/Choose an advertising goal|Choose a campaign type|Choose a goal/i.test(text)
         && button(root, /^(?:Skip|跳过)$/i)) return 'goal';
-    if (/Tell us about your business/i.test(text) || find(root, 'input', /^(?:Website URL|网站网址)$/i)) return 'business';
+    if (/Tell us about your business/i.test(text) || find(root, 'input', WEBSITE_FIELD)) return 'business';
     if (/Your account was created|Your Google Ads account has been created|您的账号已创建/i.test(text)) return 'created';
     if (/Google Tag|conversion measurement|conversion tracking|增强型转化/i.test(text)
         && button(root, TAG_LATER)) return 'tag';
@@ -422,7 +432,7 @@ function accountDestination(params) {
 function nextAction(stage, root, params) {
   switch (stage) {
     case 'landing': return startSignup(root);
-    case 'intro': return click(button(root, /^Create your first campaign$/i));
+    case 'intro': return click(introButton(root));
     case 'business': return website(root, params);
     case 'review': return review(root);
     case 'link': return click(button(root, /^(?:Skip|跳过)$/i));

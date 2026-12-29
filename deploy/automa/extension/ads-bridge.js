@@ -210,20 +210,30 @@
     port.postMessage({ ready: true, environment });
   });
 
+  async function ensureEditorWorkflows() {
+    const defaults = [
+      ['auto-magic-ads-signup', 'ads-onboarding.automa.json'],
+      ['auto-magic-ads-before-ssn', 'ads-before-ssn.automa.json'],
+    ];
+    const { workflows = [] } = await chrome.storage.local.get('workflows');
+    const existing = new Set(Object.values(workflows).map(flow => flow.id));
+    const missing = defaults.filter(([id]) => !existing.has(id));
+    if (!missing.length) return;
+    for (const [id, file] of missing) {
+      const template = await (await fetch(api.getURL(file))).json();
+      const flow = { ...template, id, createdAt: Date.now(), updatedAt: Date.now() };
+      if (Array.isArray(workflows)) workflows.push(flow);
+      else workflows[id] = flow;
+    }
+    await chrome.storage.local.set({ workflows });
+  }
+
   async function editor(command) {
     adminUntil = Date.now() + 45000;
     if (command.op === 'admin') {
       environment = command.environment;
       await chrome.storage.session.set({ adsManaged: true, adsEditor: true });
-      const template = await (await fetch(api.getURL('ads-onboarding.automa.json'))).json();
-      const id = 'auto-magic-ads-signup';
-      const { workflows = [] } = await chrome.storage.local.get('workflows');
-      if (!Object.values(workflows).some(flow => flow.id === id)) {
-        const flow = { ...template, id, createdAt: Date.now(), updatedAt: Date.now() };
-        if (Array.isArray(workflows)) workflows.push(flow);
-        else workflows[id] = flow;
-        await chrome.storage.local.set({ workflows });
-      }
+      await ensureEditorWorkflows();
       const current = await chrome.tabs.query({ url: editorUrl });
       if (current.length) {
         await chrome.windows.update(current[0].windowId, { focused: true });
@@ -231,7 +241,7 @@
         return { editor: editorTab };
       }
       const dashboard = await chrome.windows.create({
-        url: editorUrl + '#/workflows/' + id, type: 'popup', focused: true,
+        url: editorUrl + '#/workflows/auto-magic-ads-signup', type: 'popup', focused: true,
         width: 1060, height: 800,
       });
       editorTab = dashboard.tabs[0].id;

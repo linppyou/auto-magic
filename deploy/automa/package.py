@@ -12,8 +12,10 @@ from pathlib import Path
 
 import httpx
 
+from . import guide
+
 VERSION = "1.29.12"
-REVISION = "0.3.0"
+REVISION = "0.3.1"
 NAME = "Auto Magic · Automa 本机预览"
 UPSTREAM = (
     f"https://github.com/AutomaApp/automa/releases/download/v{VERSION}/automa-chrome-v{VERSION}.zip"
@@ -245,6 +247,10 @@ def build(output: Path = OUTPUT) -> Path:
             "grouped.automa.json",
         ):
             files[name] = (SOURCE / name).read_bytes()
+        diagram = guide.DIAGRAM.read_bytes()
+        files[guide.DIAGRAM.name] = diagram
+        files[guide.SCRIPT.name] = guide.SCRIPT.read_bytes()
+        files[guide.PAGE] = guide.render(diagram, standalone=False)
         files["LICENSE.txt"] = (tree / "LICENSE.txt").read_bytes()
         files["AGPL-3.0.txt"] = (ROOT / "AGPL-3.0.txt").read_bytes()
         files["AUTO-MAGIC-NOTICE.txt"] = (
@@ -254,8 +260,14 @@ def build(output: Path = OUTPUT) -> Path:
             "The business directory is excluded. See LICENSE.txt and the accompanying source archive.\n"
         ).encode()
         write_zip(target, files)
-        for flow in (WORKFLOW.name, "grouped.automa.json", "ads-onboarding.automa.json"):
+        for flow in (
+            WORKFLOW.name,
+            "grouped.automa.json",
+            "ads-onboarding.automa.json",
+            guide.DIAGRAM.name,
+        ):
             (output / flow).write_bytes(files[flow])
+        (output / guide.PAGE).write_bytes(guide.render(diagram, standalone=True))
         sources = {}
         for entry in tree.iterdir():
             if entry.name in ("build", "node_modules"):

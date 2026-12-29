@@ -35,11 +35,11 @@ Windows 默认数据目录为 `%LOCALAPPDATA%\AutoMagic`，其他平台为 `~/.a
 
 ## Google Ads 开户与验证
 
-先在总控完成数据库迁移 `0004` 并部署配套的 API 和网页。客户端使用 [Automa 0.3.0](../deploy/automa/README.md#从固定源码构建)。在本机登录 HubStudio、启用 Local API，在「连接设置」登录 Auto Magic 账号。
+先在总控完成数据库迁移 `0004` 并部署配套的 API 和网页。客户端使用 [Automa 0.3.1](../deploy/automa/README.md#从固定源码构建)。在本机登录 HubStudio、启用 Local API，在「连接设置」登录 Auto Magic 账号。
 
 ### 管理员发布
 
-1. 在「Google Ads」选择一个已关闭的授权环境，点「管理员调试」。首次打开会添加「Google Ads 开户与验证」草稿。调试时保持本机执行器运行。
+1. 在「Google Ads」选择一个已关闭的授权环境，点「管理员调试」。默认打开「Google Ads 开户与验证」草稿。工作流列表中另有「Ads 开户 · SSN 入口」[说明图](../deploy/automa/ads-before-ssn.md)，默认停用，供查看和编辑。调试时保持本机执行器运行。
 2. 在 Automa 画布保存工作流，点执行。可用表单、JSON 或 Excel 中一条任务试跑，指定的环境必须是当前调试环境。任务参数直接用于该次调试，允许的提交和付款会实际执行。
 3. 点「导出发布文件」，在总控「工作流 → 发布工作流」选择 JSON、填写新版本号并发布。也可从[初始定义](../deploy/automa/extension/ads-onboarding.automa.json)开始。版本号例如 `1.0.0`，与扩展版本独立。
 4. 各成员客户端登录或收到心跳变更后自动同步，也可点「同步工作流」。管理员可将历史版本重新设为默认。已有任务继续使用创建时绑定的版本和内容摘要。
@@ -105,7 +105,7 @@ Excel 中的已有环境行照常填「环境ID」，新建行将此列留空，
 
 本节和下节仅用于内置登记表演示。通过试用包的 `Start.cmd` 启动，或从仓库根目录执行 `uv run --no-sync python -m client --preview`。日常开户和批量执行均在「Google Ads」中完成。
 
-无需登录总控。在 Hubstudio 登录并启用 Local API，确认测试环境已关闭。使用 Windows 试用包时，先完整解压到当前用户可写的普通目录，双击 `Start.cmd`。此入口单独使用 `%LOCALAPPDATA%\AutoMagic-WorkflowPreview`，不替换现有安装，不参与正式发布。源码运行时使用 [0.3.0 扩展构建](../deploy/automa/README.md) 和 `client/workflows/bundle.py` 中的固定摘要。
+无需登录总控。在 Hubstudio 登录并启用 Local API，确认测试环境已关闭。使用 Windows 试用包时，先完整解压到当前用户可写的普通目录，双击 `Start.cmd`。此入口单独使用 `%LOCALAPPDATA%\AutoMagic-WorkflowPreview`，不替换现有安装，不参与正式发布。源码运行时使用 [0.3.1 扩展构建](../deploy/automa/README.md) 和 `client/workflows/bundle.py` 中的固定摘要。
 
 1. 进入「运行工作流」，从下拉框选择当前获准且已关闭的环境。列表按名称和 ID 显示，可点击「刷新环境」。原「浏览器环境」页的普通打开按钮仍按原方式启动。
 2. 选择「登记表预览」或「分组登记预览」。输入 AM- 加 4 至 8 位数字的测试编号和 1 至 36 字的虚构名称。例如 `AM-2402` 与「演示成员乙」。分组流程再选「体验组」或「对照组」。
