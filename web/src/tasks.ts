@@ -6,12 +6,15 @@ export const steps = {
   connect: '连接插件', execute: '执行工作流', verify: '核对回传', close: '释放环境', finish: '执行结束',
   ads_target: '核对 Ads 账号', ads_business: '业务信息', ads_settings: '账号设置',
   ads_billing: '账单与开户', ads_verification: '广告客户验证', ads_review: '查询审核结果',
+  ads_api: 'Ads API 接入',
 }
 export const statuses = {
   queued: '排队中', running: '运行中', stalled: '进度停滞', previewed: '预览已核对', failed: '执行失败',
   unknown: '结果待核实', cancelled: '已取消',
   completed: '执行完成', paused: '已暂停', reviewing: '审核中', verified: '已通过验证',
   rejected: '未通过验证', supplement: '需补充资料',
+  api_pending: 'API 审核中', api_approved: 'API 权限已获批', api_denied: 'Explorer 申请未获批',
+  api_test: '仅测试权限', api_disabled: 'API 未启用',
 }
 const errors: Record<string, string> = {
   BUNDLE: '插件校验失败', AUTHORIZATION: '授权检查失败', OPEN: '环境启动失败', CONNECT: '插件连接失败',

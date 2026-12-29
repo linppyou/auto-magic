@@ -49,6 +49,7 @@ def _positive(value) -> int | None:
 
 AUTH_REQUIRED = "请在 Hubstudio 官方客户端登录，并启用当前账号可用的本地 API 后刷新。"
 AUTH_MESSAGES = ("登录", "login", "token", "密钥", "auth", "鉴权", "认证", "api key", "apikey")
+RATE_LIMITED = "HubStudio 本地接口限流，请稍后再试。"
 
 
 def _check_result(code: str, result: dict):
@@ -56,7 +57,7 @@ def _check_result(code: str, result: dict):
         return
     message = str(result.get("msg") or result.get("message") or result.get("statusMsg") or "").casefold()
     if code == "429" or any(s in message for s in ("频繁", "频率", "限流", "rate limit")):
-        raise RateLimited("Hubstudio 接口限流，稍后会自动重试。")
+        raise RateLimited(RATE_LIMITED)
     if code in ("401", "403") or any(s in message for s in AUTH_MESSAGES):
         raise HubError(AUTH_REQUIRED)
     raise HubError("Hubstudio 拒绝请求，请检查团队、权限和环境状态。")
@@ -89,7 +90,7 @@ class LocalAPI:
     ) -> dict:
         delay = self._next.get(path, 0) - time.monotonic()
         if delay > 0.65:
-            raise RateLimited("Hubstudio 接口限流，稍后会自动重试。")
+            raise RateLimited(RATE_LIMITED)
         if delay > 0:
             time.sleep(delay)
         headers = {"Accept-Language": "zh-CN"}
@@ -106,7 +107,7 @@ class LocalAPI:
             if response.status_code in (401, 403):
                 raise HubError(AUTH_REQUIRED)
             if response.status_code == 429:
-                raise RateLimited("Hubstudio 接口限流，稍后会自动重试。")
+                raise RateLimited(RATE_LIMITED)
             response.raise_for_status()
             result = response.json()
             if not isinstance(result, dict):
@@ -130,6 +131,31 @@ class LocalAPI:
             ) from None
         except ValueError:
             raise HubError("Hubstudio 响应格式不正确，请检查接口版本。") from None
+
+    def environment(self, code: str) -> tuple[str, str]:
+        """Verify one current grant without replacing the desktop's full list or group cache."""
+        if not code:
+            raise HubError("缺少目标环境编号，已停止核对。")
+        # A second slot exposes duplicate rows even when a version omits total.
+        # Never paginate or broaden this request if the filter is unsupported.
+        data = self._request(
+            "env/list", {"current": 1, "size": 2, "containerCodes": [code]},
+            timeout=min(self.list_timeout, 8),
+        )
+        rows = data.get("list")
+        if rows == []:
+            raise HubError("未找到目标环境授权，请核对 HubStudio 当前账号、团队和权限。")
+        if (
+            not isinstance(rows, list)
+            or len(rows) != 1
+            or not isinstance(rows[0], dict)
+            or _id(rows[0].get("containerCode")) != code
+            or ("total" in data and _id(data["total"]) != "1")
+        ):
+            raise HubError("HubStudio 未唯一返回目标环境，请核对本地 API 版本和环境授权。")
+        name = rows[0].get("containerName")
+        group = _group(rows[0], _group(data))
+        return name[:150] if isinstance(name, str) and name else code, group
 
     def list_environments(self) -> dict[str, str]:
         """Page through the signed-in user's list. Discard account and proxy fields."""

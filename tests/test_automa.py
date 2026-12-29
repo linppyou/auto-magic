@@ -40,7 +40,16 @@ def test_preview_permissions_and_graph():
         ads_campaign_script,
         signup_script,
         payment_script,
+        api_setup,
+        api_access,
     ) = config["content_scripts"]
+    assert api_setup["js"] == ["ads-api-setup.js"]
+    assert api_access["js"] == ["ads-cloud.js"]
+    assert not api_setup["all_frames"] and not api_access["all_frames"]
+    assert len(api_access["matches"]) == 3 and len(api_setup["matches"]) == 2
+    assert all(url.startswith(("https://ads.google.com/aw/", "https://console.cloud.google.com/"))
+               and url.count("*") == 1 and url.endswith("*") and not url.endswith("/*")
+               for entry in (api_access, api_setup) for url in entry["matches"])
     assert script["include_globs"] == [package.URL, package.WEB_URL]
     assert not script["all_frames"] and "<all_urls>" not in str(script)
     assert gmail_script["matches"] == ["https://mail.google.com/mail/*"]

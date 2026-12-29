@@ -62,8 +62,14 @@ export function currentAccount(params, signup) {
       emails.add(match[0].toLowerCase());
     }
   }
-  const titleCid = clean(document.title).match(/^\d{3}-\d{3}-\d{4}\b/);
-  if (titleCid) cids.add(titleCid[0].replaceAll('-', ''));
+  // A localized Ads tab may read "Campaigns - 123-456-7890 - Google Ads".
+  // Treat all formatted customer numbers in such a title as competing evidence.
+  // An arbitrary title, page body, or URL routing ID is never the active CID.
+  const tab = clean(document.title);
+  if (/^\d{3}-\d{3}-\d{4}\b/.test(tab)
+      || /(?:^|\s[-–—|]\s)\d{3}-\d{3}-\d{4}\s[-–—|]\sGoogle (?:Ads|广告|廣告)$/i.test(tab)) {
+    for (const match of tab.matchAll(/\b\d{3}-\d{3}-\d{4}\b/g)) cids.add(match[0].replaceAll('-', ''));
+  }
   const identity = {};
   if (emails.size === 1) identity.email = one([...emails]);
   if (cids.size === 1) identity.cid = one([...cids]);
@@ -88,6 +94,86 @@ export function activeRoot() {
   return foreground.length ? one(foreground) : document.body;
 }
 
+// Stable manual stops from the old runner. Return only fixed codes so that no
+// login prompt, payment text, or other page contents reach a task log.
+export function signupInterruption(root) {
+  const text = title(root).replace(/[’‘]/g, "'");
+  if (/suspicious activity|unusual activity|unrecognized activity|可疑活[动動]|异常活动|actividad (?:sospechosa|inusual)|의심스러운 활동/i.test(text)
+      && /(?:change|reset|update) (?:your )?password|(?:更改|修改|重设|重置).{0,10}(?:密码|密碼)|cambiar (?:tu |su )?contraseña|비밀번호를 (?:변경|바꾸)/i.test(text)) {
+    return 'signup-login-protection';
+  }
+  if (/\bOR_CCREU_[A-Z0-9_]+\b|We couldn't complete this action.*(?:another|different) payment method|No pudimos completar esta (?:acción|operación).*otr[oa].*pago|无法完成此操作.*(?:其他付款方式|其他支付方式)|이 작업을 완료할 수 없습니다.*다른 결제 수단/i.test(text)) {
+    return 'signup-payment-declined';
+  }
+  const card = /card|mastercard|visa|amex|american express|discover|银行卡|信用卡|借记卡|카드|カード/i;
+  const temporary = /temporary (?:charge|transaction)|pending (?:charge|transaction)|临时扣款|临时收费|暫時扣款|임시 승인|仮請求/i;
+  if (card.test(text) && (/verify your .{0,26}(?:to keep it secure|with a code)/i.test(text)
+      || (temporary.test(text) && /verif(?:y|ication)|security check|验证|驗證|確認|확인|認証/i.test(text)))) {
+    return 'signup-card-check';
+  }
+  if (/enter the verification code|verify you are human|2-step verification|verify your payment information|one.time (?:code|password)|3d secure|验证您是真人|输入验证码|两步验证/i.test(text)) {
+    return 'signup-security';
+  }
+  if (/turn off ad blockers|Google Ads can't work when you're using an ad blocker|(?:关闭|停用|禁用).{0,20}广告拦截|(?:desactiva|deshabilita) (?:los )?bloqueadores de anuncios|광고 차단.{0,30}(?:해제|끄기)|広告ブロッカー.{0,30}(?:オフ|無効)/i.test(text)) {
+    // Ads keeps a pre-rendered blocker warning in the page whose wrapper is hidden
+    // with opacity:0 when no blocker is active. innerText still includes it, so
+    // only report a blocker when the warning itself is actually visible.
+    const warning = Array.from(document.querySelectorAll('.ad-blocker-detected-inner-warning, #ad-blocker-msg'))
+      .find(el => verificationVisible(el) && (root === document.body || root.contains(el)));
+    if (warning) return 'signup-blocker';
+  }
+  if (/we couldn't complete this action/i.test(text)
+      || all(root, '[role="alert"]').some(el => /something went wrong|unable to save|please try again|couldn't (?:save|submit)|请稍后重试|无法提交|无法保存/i.test(title(el)))) {
+    return 'signup-form-error';
+  }
+  return null;
+}
+
+// JS word boundaries only delimit the English labels. Chinese actions can end
+// directly before punctuation, task details or the end of an accessible name.
+const TASK_ACTION = /^(?:(?:Start task|Continue task|Resume task|Start verification|Submit|Pay now)\b|开始任务|继续任务|恢复任务|开始验证|提交|立即付款)/i;
+const TASK_NOTICE = /\b(?:complete (?:these|the) tasks to get verified|complete verification tasks)\b|完成这些任务以便通过验证|完成验证任务/i;
+const READ_ERROR = /\b(?:something went wrong|an error occurred|please try again|couldn.t (?:save|submit))\b|请稍后重试|出错了|发生错误|出现错误|无法提交|无法保存/i;
+const START_TASK = /^(?:(?:Start task|Continue task|Resume task|Start verification)\b|开始任务|继续任务|恢复任务|开始验证)/i;
+const ORDINARY_TASK = /^Start task(?:\s*[:：]|\s+for\s+).*(?:EU political|organization|pays for|payment method)/i;
+const PERSONAL_TASK = /\b(?:SSN|social security|identity|identification|ID|document[s]?|passport|licen[cs]e|verify yourself|start verification)\b|社会保障|社保号|身份|证件|护照|驾照|本人|开始验证/i;
+
+export function verificationVisible(el) {
+  if (!visible(el)) return false;
+  const rect = el.getBoundingClientRect?.();
+  if (rect && (!rect.width || !rect.height)) return false;
+  for (let node = el; node; node = node.parentElement) {
+    if (getComputedStyle(node).opacity === '0') return false;
+  }
+  return true;
+}
+
+function taskControls(root, pattern) {
+  return Array.from(root.querySelectorAll(BUTTON)).filter(el => verificationVisible(el)
+    && (pattern.test(controlName(el)) || pattern.test(title(el))));
+}
+
+// A Material wrapper may carry the descriptive aria-label while the nested
+// native button just says "Start task". Keep both labels and count one target.
+export function verificationTask(root) {
+  const controls = taskControls(root, START_TASK);
+  if (!controls.length) return null;
+  const leaves = controls.filter(el => !controls.some(child => el !== child && el.contains(child)));
+  if (leaves.length !== 1) return { error: 'verification-ambiguous' };
+  const target = leaves[0];
+  const names = controls.flatMap(el => [controlName(el), title(el)]);
+  const row = target.closest('tr,li,[role="row"],[role="listitem"]');
+  if (names.some(name => PERSONAL_TASK.test(name)) || PERSONAL_TASK.test(title(row))) {
+    // Local dev override: the SSN task is opened in-browser and filled by the
+    // verified identity frame handler. Other personal tasks remain manual.
+    if (names.some(name => /SSN|social security|社会保障/i.test(name))) return { target };
+    return { manualVerification: true };
+  }
+  if (!names.some(name => ORDINARY_TASK.test(name))) return { error: 'verification-unknown' };
+  if (!controls.every(enabled)) return { error: 'control-disabled' };
+  return { target };
+}
+
 export function verificationStatus(root) {
   const text = title(root);
   if (/\b(?:verification failed|verification was unsuccessful|verification denied|documents? (?:were|was) rejected)\b|验证未通过|验证失败/i.test(text)) {
@@ -100,10 +186,15 @@ export function verificationStatus(root) {
       || (/Under review|审核中/i.test(text) && /Advertiser verification|identity verification|广告客户验证/i.test(text))) {
     return 'reviewing';
   }
-  if (matches(root, BUTTON, /^(?:Start task|Continue task|Resume task|Submit|Pay now|开始任务)\b/i).length) {
+  if (READ_ERROR.test(text) || all(root, '[aria-invalid="true"]').length) {
+    return 'manual';
+  }
+  if (TASK_NOTICE.test(text) || taskControls(root, TASK_ACTION).length) {
     return 'required';
   }
-  if (/\b(?:Advertiser verification completed|Identity verified|Your verification was successful|Verification successful)\b|广告客户验证已完成|身份验证已通过/i.test(text)) {
+  // title() folds adjacent headings "Advertiser verification" and "Completed
+  // tasks" onto one line. That pair requires the full checklist below.
+  if (/\b(?:Advertiser verification completed(?!\s+tasks?\b)|Identity verified|Your verification was successful|Verification successful)\b|广告客户验证已完成|身份验证已通过/i.test(text)) {
     return 'verified';
   }
   if (/Advertiser verification/i.test(text) && /Completed tasks/i.test(text)

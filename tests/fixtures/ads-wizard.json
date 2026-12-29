@@ -1,0 +1,44 @@
+{
+  "stops": [
+    ["Please change your password after suspicious activity", "signup-login-protection"],
+    ["因异常活动需要您重置密码", "signup-login-protection"],
+    ["Verify your Visa to keep it secure", "signup-card-check"],
+    ["银行卡验证需要临时扣款", "signup-card-check"],
+    ["We couldn’t complete this action. Try a different payment method.", "signup-payment-declined"],
+    ["无法完成此操作，请尝试其他付款方式", "signup-payment-declined"],
+    ["OR_CCREU_TEST", "signup-payment-declined"],
+    ["Turn off ad blockers", "signup-blocker"],
+    ["请关闭广告拦截插件", "signup-blocker"],
+    ["Verify you are human", "signup-security"],
+    ["请输入验证码", "signup-security"]
+  ],
+  "links": [
+    ["Connect other Google products", "Next", "products"],
+    ["Linked accounts", "Next", "linked"],
+    ["关联其他 Google 产品", "下一步", "products"],
+    ["关联的账号", "下一步", "linked"],
+    ["Productos de Google conectados", "Siguiente", "products"],
+    ["Cuentas vinculadas", "Siguiente", "linked"],
+    ["연결된 Google 제품", "다음", "products"],
+    ["연결된 계정", "다음", "linked"],
+    ["リンク アカウント", "次へ", "linked"],
+    ["Link more accounts", "Skip", "more"]
+  ],
+  "tag": [
+    ["Google Tag", "I’ll do this later", "later"],
+    ["Want to set up your Google Tag later?", "Set up Google Tag later", "confirm"],
+    ["To enable conversion measurement", "Set up later", "warning"]
+  ],
+  "sites": [
+    ["Website URL", "Next"],
+    ["Enter a web page URL (required)", "Continue"],
+    ["웹페이지 URL 입력(필수)", "다음"],
+    ["网站网址", "下一步"],
+    ["URL del sitio web", "Siguiente"]
+  ],
+  "settings": [
+    [["Billing country", "United States"], ["Time zone", "(GMT-08:00) Los Angeles Time"], ["Currency", "US Dollar (USD $)"]],
+    [["Billing country or territory", "United States of America"], ["Timezone", "(UTC−07:00) Pacific Daylight Time"], ["Currency", "US Dollar (USD US$)"]],
+    [["国家/地区", "美国"], ["时区", "洛杉矶时间"], ["币种", "美元（USD）"]]
+  ]
+}

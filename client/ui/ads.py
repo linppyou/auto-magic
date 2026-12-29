@@ -1,11 +1,13 @@
 """Member execution and administrator entry to the local Automa editor."""
 
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from threading import Event
+from typing import Any
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -30,6 +32,42 @@ from ..storage import ClientError
 from ..tasks import journal
 from .views import button, card, form_row, input_box, label, line
 from .workflow import Choice
+
+
+def _unstarted(record: dict[str, Any]) -> bool:
+    return record["status"] == "queued" or (
+        record["status"] == "paused" and record.get("stage") == "queue"
+    )
+
+
+def _outcome(record: dict[str, Any]) -> str:
+    status = record["status"]
+    if record.get("waiting_for_user") and status in {"running", "paused"}:
+        return "等待本人验证" if status == "running" else "验证回读已暂停"
+    if _unstarted(record):
+        return "未启动"
+    if status == "completed":
+        if record.get("verification") == "required":
+            return "验证有待办"
+        if record.get("account") == "signup":
+            return "开户未完成"
+        if record.get("mode") == "check":
+            return "查询完成"
+    return journal.OUTCOMES[status]
+
+
+def _run_summary(results: list[dict[str, Any]]) -> str:
+    if not results:
+        return "本轮没有任务结果，请核对执行记录。"
+    counts = Counter(_outcome(row) for row in results)
+    if len(results) == 1:
+        summary = f"{_outcome(results[0])} · {results[0]['message']}"
+    else:
+        details = "，".join(f"{status} {count} 项" for status, count in counts.items())
+        summary = f"本轮共 {len(results)} 项，{details}。"
+    if counts["未启动"]:
+        summary += " 请在执行记录中选中未启动的原任务，核对原因后点击「启动所选任务」。"
+    return summary
 
 
 def _choices(options):
@@ -90,7 +128,11 @@ class AdsView(QObject):
         self.editor.hide()
         line(top, self.version_label, None, self.editor, self.sync_button)
         self.notice = label("", "feedback", True)
-        self.progress.connect(self.notice.setText, Qt.ConnectionType.QueuedConnection)
+        self._history_timer = QTimer(self)
+        self._history_timer.setSingleShot(True)
+        self._history_timer.timeout.connect(self._show_progress_rows)
+        self._reload_pending = False
+        self.progress.connect(self._progress, Qt.ConnectionType.QueuedConnection)
         top.addWidget(self.notice)
 
         box = card(parent)
@@ -99,7 +141,7 @@ class AdsView(QObject):
         self.env.setPlaceholderText("请选择已关闭的环境")
         self.env.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.env.setMinimumContentsLength(8)
-        self.mode = _choices({"check": "仅检查状态", "create": "首次开户", "resume": "接续开户"})
+        self.mode = _choices({"check": "仅检查状态", **inputs.MODES})
         form_row(box, [("任务来源", self.source), ("HubStudio 环境", self.env), ("任务模式", self.mode)])
         self.form = QWidget()
         form = QVBoxLayout(self.form)
@@ -136,7 +178,7 @@ class AdsView(QObject):
         page = QWidget()
         controls = QGridLayout(page)
         self.grants = {}
-        for i, (key, name) in enumerate(inputs.ACTIONS.items()):
+        for i, (key, name) in enumerate((k, v) for k, v in inputs.ACTIONS.items() if k not in inputs.API_ACTIONS):
             grant = QCheckBox(name)
             self.grants[key] = grant
             controls.addWidget(grant, i // 2, i % 2)
@@ -149,6 +191,18 @@ class AdsView(QObject):
             label("仅勾选本次允许自动执行的动作，未授权时暂停。", "muted", True), 4, 0, 1, 2
         )
         self.tabs.addTab(page, "本次预授权")
+        api_page = QWidget()
+        api_box = QVBoxLayout(api_page)
+        self.project = input_box("现有 Cloud 项目 ID，或填 new 并授权创建新项目")
+        api_box.addWidget(self.project)
+        for key, title in inputs.API_ACTIONS.items():
+            self.grants[key] = QCheckBox(title)
+            api_box.addWidget(self.grants[key])
+        api_box.addWidget(label(
+            "开户时留空即跳过。填写后在验证通过时接续。独立 API 任务需邮箱和 CID。"
+            "现有项目不勾选授权时只查询。每项操作仅执行一次。", "muted", True
+        ))
+        self.tabs.addTab(api_page, "Ads API")
         self.tabs.currentChanged.connect(self._tab_changed)
         self._tab_changed(0)
         form.addWidget(self.tabs)
@@ -211,7 +265,12 @@ class AdsView(QObject):
         source = self.source.currentData()
         can_write = self.mode.currentData() != "check"
         self.form.setVisible(source == "form")
-        self.website.setVisible(can_write)
+        api_only = self.mode.currentData() == "api"
+        self.website.setVisible(can_write and not api_only)
+        for index in range(3):
+            self.tabs.setTabVisible(index, not api_only)
+        if api_only:
+            self.tabs.setCurrentIndex(3)
         self.tabs.setVisible(can_write)
         self.import_panel.setVisible(source == "sheet")
         self.json.setVisible(source == "json")
@@ -248,13 +307,19 @@ class AdsView(QObject):
             widget.setEnabled(enabled)
         self._selection()
 
+    def _selected(self) -> dict[str, Any] | None:
+        rows = self.table.selectionModel().selectedRows()
+        if len(rows) == 1 and 0 <= rows[0].row() < len(self.records):
+            return self.records[rows[0].row()]
+        return None
+
     def _selection(self):
-        index = self.table.currentRow()
-        selected = self.records[index] if 0 <= index < len(self.records) else None
+        selected = self._selected()
         self.supplement.setVisible(
             bool(
                 selected
-                and selected["mode"] != "check"
+                and selected["mode"] not in {"check", "api"}
+                and not selected.get("waiting_for_user")
                 and selected["status"] in ("paused", "supplement")
             )
         )
@@ -268,9 +333,12 @@ class AdsView(QObject):
                 and self.window.profile.token_ref
             )
         )
-        self.proceed.setText(
-            "继续查询" if selected and selected["status"] == "reviewing" else "继续所选任务"
-        )
+        action = "继续所选任务"
+        if selected and selected["status"] in {"reviewing", "api_pending"}:
+            action = "继续查询"
+        elif selected and _unstarted(selected):
+            action = "启动所选任务"
+        self.proceed.setText(action)
         if selected:
             stamp = datetime.fromisoformat(selected["updated"]).astimezone().strftime("%m-%d %H:%M")
             self.detail.setText(f"{stamp} · v{selected['version']} · {selected['message']}")
@@ -292,7 +360,7 @@ class AdsView(QObject):
 
     def _clear(self):
         self.task_id.clear()
-        for item in [self.email, self.cid, self.amount, self.website]:
+        for item in [self.email, self.cid, self.amount, self.website, self.project]:
             item.setText("")
         for group in self.groups.values():
             for widget in group.values():
@@ -334,11 +402,28 @@ class AdsView(QObject):
             self.window._submit("ads-sync", lambda: ads_catalog.sync(self.root))
             self._buttons()
 
-    def reload(self):
+    @Slot(str)
+    def _progress(self, message: str) -> None:
+        if not self.window._active.intersection({"ads-run", "ads-editor"}):
+            return
+        self.notice.setText(message)
+        # Coalesce concurrent workers' updates. Only reload the local history,
+        # never the HubStudio environment list while an operator is verifying.
+        if "ads-run" in self.window._active and not self._history_timer.isActive():
+            self._history_timer.start(1000)
+
+    def _show_progress_rows(self) -> None:
+        if "ads-run" in self.window._active:
+            self.reload()
+
+    def reload(self) -> None:
         def read():
             return ads_catalog.cached(self.root), ads.history(self.root)
 
         if not self.window._changing_account:
+            if "ads-data" in self.window._active:
+                self._reload_pending = True
+                return
             self.window._submit("ads-data", read)
 
     def _render(self, catalog, records):
@@ -347,9 +432,10 @@ class AdsView(QObject):
         self.version = catalog["items"][0]["version"] if catalog["items"] else ""
         caption = "开户与验证 · v" + self.version if self.version else "暂无已发布版本"
         self.version_label.setText(caption if self.window.profile.token_ref else "请先登录总控")
-        current = self.table.currentRow()
-        old = self.records[current]["task_id"] if current >= 0 and current < len(self.records) else None
+        selected = self._selected()
+        old = selected["task_id"] if selected else None
         self.table.blockSignals(True)
+        self.table.clearSelection()
         self.records = records
         self.table.setRowCount(len(records))
         for i, record in enumerate(records):
@@ -357,8 +443,8 @@ class AdsView(QObject):
                 record["task_id"],
                 record["environment"],
                 inputs.MODES[record["mode"]],
-                journal.STEPS[record["stage"]],
-                journal.OUTCOMES[record["status"]],
+                journal.STEPS["queue" if _unstarted(record) else record["stage"]],
+                _outcome(record),
             ]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -394,11 +480,15 @@ class AdsView(QObject):
         params = {"email": self.email.text(), "cid": self.cid.text()}
         auth = {}
         if self.mode.currentData() != "check":
-            params["website_url"] = self.website.text()
-            for key, fields in self.groups.items():
+            api_only = self.mode.currentData() == "api"
+            params["api_project"] = self.project.text()
+            if not api_only:
+                params["website_url"] = self.website.text()
+            for key, fields in (() if api_only else self.groups.items()):
                 values = {name: _read_field(widget) for name, widget in fields.items()}
                 params[key] = {k: v for k, v in values.items() if v not in ("", None)}
-            auth["actions"] = [key for key, grant in self.grants.items() if grant.isChecked()]
+            auth["actions"] = [key for key, grant in self.grants.items()
+                               if grant.isChecked() and (not api_only or key in inputs.API_ACTIONS)]
             if "pay" in auth["actions"]:
                 auth.update(amount=self.amount.text(), currency="USD")
         return [
@@ -460,8 +550,8 @@ class AdsView(QObject):
             self._continue(supplement=Path(filename))
 
     def _continue(self, *, supplement=None):
-        if self.proceed.isEnabled():
-            record = self.records[self.table.currentRow()]
+        record = self._selected()
+        if self.proceed.isEnabled() and record:
             self.usage = (1, 0, None)
             self._launch(
                 "ads-run",
@@ -494,7 +584,10 @@ class AdsView(QObject):
 
     def completed(self, name, value, error):
         if name == "ads-data":
-            if not error:
+            if self._reload_pending:
+                self._reload_pending = False
+                self.reload()
+            elif not error:
                 self._render(*value)
         elif name == "ads-sync":
             self.notice.setText(error or ("同步完成" if value["items"] else "尚未发布工作流。"))
@@ -505,6 +598,7 @@ class AdsView(QObject):
         elif name == "ads-template":
             self.notice.setText(error or "已保存 Google Ads 任务模板。")
         elif name in ("ads-run", "ads-editor"):
+            self._history_timer.stop()
             self.usage = (0, 0, None)
             self.window.set_account_enabled(True)
             self.pause.hide()
@@ -512,14 +606,8 @@ class AdsView(QObject):
                 self.notice.setText(error)
             elif name == "ads-editor":
                 self.notice.setText("编辑器调试已结束。")
-            elif len(value) == 1:
-                self.notice.setText(value[0]["message"])
             else:
-                waiting = sum(item["status"] == "queued" for item in value)
-                self.notice.setText(
-                    f"本轮已处理 {len(value) - waiting} 项，待执行 {waiting} 项。请在执行记录中核对结果。"
-                )
+                self.notice.setText(_run_summary(value))
             self.reload()
-            self.window._refresh()
             self.window._send_events()
         self._buttons()

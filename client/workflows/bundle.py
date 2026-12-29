@@ -10,9 +10,9 @@ from pathlib import Path, PureWindowsPath
 from ..storage import ClientError
 
 EXTENSION_ID = "bhfeckjpiklohfnjbafnkpncpkoilajc"
-VERSION = "0.3.0"
+VERSION = "0.3.4"
 PACKAGE = f"auto-magic-preview-{VERSION}.zip"
-DIGEST = "d69967cefd50d8bf92ce5b8f28ebc15be7652ca0bb1c600f52f67161dc12324c"
+DIGEST = "be6dc226e5d27c68aab7275a3b3092a67446c0608d9ec6d74cdaf0183a2b5d84"
 
 
 def archive_path() -> Path:

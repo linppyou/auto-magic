@@ -550,10 +550,14 @@ class Window(Desktop):
             else:
                 self.ads.reload()
             self._sync_workflow()
-        if index in (0, 3, 5) or (index == 4 and not self._hub_ready):
+        if index in (0, 3) or (index in (4, 5) and not self._hub_ready):
             self._refresh()
 
     def _poll(self):
+        # Ads validates each selected environment on demand. Periodic full
+        # scans otherwise monopolize the same HubStudio connection on resume.
+        if self.pages.currentIndex() == 5 and self._hub_ready:
+            return
         if (
             self.pages.currentIndex() in (0, 3, 4, 5) and self.isVisible() and not self.isMinimized()
         ) or any(row.state == "已打开" for row in self._rows):

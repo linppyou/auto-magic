@@ -2,8 +2,10 @@
 
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from test_ads import TARGET, request
@@ -95,6 +97,7 @@ def chromium(tmp_path):
         pw.chromium.launch_persistent_context(
             str(user_dir),
             channel="chromium",
+            executable_path=os.environ.get("AM_TEST_CHROMIUM_EXE"),
             headless=True,
             viewport={"width": 1280, "height": 840},
             args=[
@@ -106,6 +109,7 @@ def chromium(tmp_path):
         ) as context,
     ):
         port = int((user_dir / "DevToolsActivePort").read_text().splitlines()[0])
+        context.route(re.compile(r"^https?://"), lambda route: route.abort())
         context.route(
             "https://ads.google.com/**", lambda route: route.fulfill(content_type="text/html", body=SITE)
         )
@@ -155,11 +159,16 @@ def test_complete_mock_signup_chromium(chromium, device):
     checkpoint.state["tab"] = tab
     checkpoint.begin()
     seen = set()
+    manual = []
     now = [1000.0]
 
     def tick(seconds):
         now[0] += seconds
         page.wait_for_timeout(5)
+        if checkpoint.state.get("awaiting_person") and not manual:
+            assert page.locator('input[type=file]').evaluate("el => el.files.length") == 0
+            manual.append("simulated human handoff")
+            page.evaluate("render('verified')")
 
     flow = Flow(
         checkpoint,
@@ -179,7 +188,7 @@ def test_complete_mock_signup_chromium(chromium, device):
         "ads_verification",
         "ads_review",
     }
-    assert page.evaluate("steps.length") == 14
+    assert manual and page.evaluate("steps.length") == 13
     assert page.evaluate("steps.every(([key,ok])=>ok)")
     assert checkpoint.state["used"] == [
         "settings",
@@ -188,8 +197,6 @@ def test_complete_mock_signup_chromium(chromium, device):
         "terms",
         "billing.submit",
         "identity.eu",
-        "identity.front",
-        "identity.document",
     ]
     assert not checkpoint.state.get("pending")
 
@@ -226,6 +233,7 @@ def test_editor_export_and_draft_parameters(chromium):
     assert normalize_graph(task["graph"]) == normalize_graph(json.loads(data))
     assert bridge.send("notify", value={"done": True, "message": "已完成只读查询"})["connected"]
     expect(dialog.locator("[name=email]")).to_have_value("")
+    expect(dialog.locator("[name=interval]")).to_have_value("15")
     stored = editor.evaluate("async () => JSON.stringify(await chrome.storage.local.get(null))")
     assert TARGET["email"] not in stored
 
@@ -251,6 +259,53 @@ def test_only_check_and_recheck_identity_before_action(chromium):
         )
         assert result["error"] == expected
         assert page.locator("main input").input_value() == ""
+
+
+def test_manual_sidebar_and_stale_success_in_isolated_browser(chromium, device):
+    """Use a real cross-origin child frame backed exclusively by local routes."""
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    context.route("https://ads.google.com/aw/policy/account", lambda route: route.fulfill(
+        content_type="text/html", path=Path("tests/fixtures/ads-manual-policy.html")
+    ))
+    context.route("https://payments.google.com/**", lambda route: route.fulfill(
+        content_type="text/html", body="<main>Simulated sidebar, no input fields</main>"
+    ))
+    page.goto("https://ads.google.com/aw/policy/account")
+    record = Checkpoint(device.root, device.profile.device_id, request(), "1.2.3", device.graph, False)
+    record.state["tab"] = tab
+    record.begin()
+    now = [100.0]
+    notices = []
+
+    def progress(stage, message):
+        if stage != "ads_verification":
+            return
+        notices.append(message)
+        if "请本人" in message:
+            assert page.evaluate("clicked") == 0
+            page.evaluate("showPanel()")
+            page.frame_locator("iframe").locator("main").wait_for()
+        elif "侧栏" in message:
+            assert record.snapshot.get("verification") != "verified"
+            read = bridge.send("page", request={"mode": "check", "action": "read", "params": TARGET})
+            assert read["manualFrame"] and read["verification"] == "required"
+            assert "source=mock" not in str(read)
+            assert bridge.send("refresh", documentId=read["documentId"], target=TARGET).get("error")
+            page.evaluate("hidePanel()")
+        elif "已回到原账号的验证页" in message:
+            assert record.snapshot.get("verification") != "verified"
+            page.evaluate("verified()")
+
+    def tick(seconds):
+        now[0] += seconds
+        assert now[0] < 150, notices
+        page.wait_for_timeout(5)
+
+    status, _ = Flow(record, bridge, progress, lambda: False, clock=lambda: now[0], sleep=tick).run()
+    assert status == "verified"
+    assert all(any(part in line for line in notices) for part in ("请本人", "侧栏", "尚未读到", "连续两次"))
+    assert not record.state.get("awaiting_person") and page.evaluate("clicked") == 0
 
 
 def test_framed_payment_requires_bound_parent_and_single_grant(chromium):

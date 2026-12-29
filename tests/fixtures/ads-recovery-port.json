@@ -1,0 +1,46 @@
+{
+  "slow_link": [
+    {"stage": "link", "navigationKey": "products"},
+    {"stage": "link", "navigationKey": "products"},
+    {"stage": "loading", "reason": "parent-not-ready"},
+    {"stage": "unknown", "error": "page-unavailable"},
+    {"stage": "link", "navigationKey": "products", "documentId": "new-document"},
+    {"stage": "link", "navigationKey": "linked", "documentId": "new-document"},
+    {"stage": "link", "navigationKey": "linked", "documentId": "new-document"},
+    {"stage": "goal", "documentId": "new-document"},
+    {"stage": "leave", "documentId": "new-document"},
+    {"stage": "settings", "required": "settings", "actionId": "settings"}
+  ],
+  "tag": [
+    {"stage": "created"},
+    {"stage": "tag", "navigationKey": "later"},
+    {"stage": "tag", "navigationKey": "confirm"},
+    {"stage": "tag", "navigationKey": "warning"},
+    {"stage": "tag", "navigationKey": "warning"},
+    {"stage": "verification", "verification": "required"},
+    {"stage": "verification", "verification": "required"},
+    {"stage": "verification", "verification": "required", "manualVerification": true, "manualFrame": true},
+    {"stage": "unknown", "error": "page-unavailable"},
+    {"stage": "verified", "verification": "verified"},
+    {"stage": "verified", "verification": "verified"}
+  ],
+  "backtrack": [
+    {"stage": "link", "navigationKey": "products"},
+    {"stage": "link", "navigationKey": "linked"},
+    {"stage": "link", "navigationKey": "products"}
+  ],
+  "review": [
+    {"stage": "review"},
+    {"stage": "review"},
+    {"stage": "review", "navigation": true},
+    {"stage": "review", "navigation": true},
+    {"stage": "link", "navigationKey": "more"}
+  ],
+  "account": [
+    {"stage": "accounts"},
+    {"stage": "accounts"},
+    {"stage": "loading", "error": "parent-not-ready"},
+    {"stage": "accounts"},
+    {"stage": "verified", "verification": "verified"}
+  ]
+}

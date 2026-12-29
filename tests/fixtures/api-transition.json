@@ -1,0 +1,9 @@
+{
+  "existing": "demo-local",
+  "email": "member@example.test",
+  "cid": "1234567890",
+  "bad": ["", "123456", "a-&project=another", "wrong/path", "UPPERCASE", "short", "project-"],
+  "blocking": ["manual", "permissions", "existing", "mismatch", "missing", "unknown"],
+  "decisions": ["approved", "denied", "pending", "test"],
+  "normal": {"library": "disabled", "metrics": "enabled", "overview": "eligible", "create": "blank"}
+}

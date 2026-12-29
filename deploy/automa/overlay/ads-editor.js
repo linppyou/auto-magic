@@ -16,7 +16,7 @@ function releaseGraph(flow, interval) {
     const source = ordered[index].id;
     const link = { source, target, sourceHandle: source + '-output-1', targetHandle: target + '-input-1' };
     if (!edges.some(edge => Object.entries(link).every(([k, v]) => edge[k] === v))) {
-      throw Error('请核对节点顺序，首个节点应为「核对目标与任务模式」。');
+      throw Error('请核对节点顺序，首个节点应为「核对目标」。');
     }
     return link;
   });
@@ -44,6 +44,7 @@ const identity = [
 const actions = [
   ['settings', '确认账号设置'], ['save_payment', '保存付款方式'], ['terms', '接受条款'],
   ['submit_billing', '提交账单资料'], ['submit_identity', '提交验证资料'], ['pay', '一次性付款'],
+  ['create_project', '创建独立 Cloud 项目'], ['enable_api', '启用 Google Ads API'], ['apply_explorer', '申请 Explorer 权限'],
 ];
 
 function control(section, [key, label, type = 'text']) {
@@ -83,9 +84,10 @@ function panel() {
     '<label>审核查询间隔（秒）<input name="interval" type="number" min="10" max="60" required value="15"></label></div>' +
     '<section id="am-input"><div class="grid"><label>任务编号<input name="task_id"></label>' +
     '<label>任务模式<select name="mode"><option value="check">仅检查状态</option><option value="resume">接续开户</option>' +
-    '<option value="create">首次开户</option></select></label><label>Google 邮箱<input name="email" type="email"></label>' +
+    '<option value="create">首次开户</option><option value="api">Ads API 接入</option></select></label><label>Google 邮箱<input name="email" type="email"></label>' +
     '<label>Ads CID<input name="cid"></label></div><section id="am-extra" hidden>' +
     '<label>网站地址<input name="website_url"></label>' +
+    '<label>Cloud 项目 ID（留空跳过 API，new 需单独授权创建）<input name="api_project"></label>' +
     '<details><summary>付款资料</summary><div class="grid">' + billing.map(f => control('billing', f)).join('') +
     '</div></details><details><summary>验证资料</summary><div class="grid">' + identity.map(f => control('identity', f)).join('') +
     '</div></details><details><summary>本次任务预授权</summary><div class="grid">' +
@@ -118,6 +120,12 @@ async function formTask(data, environment) {
   const params = { email: data.get('email'), cid: data.get('cid') };
   const task = { task_id: data.get('task_id'), environment, mode, params };
   if (mode === 'check') return task;
+  const project = data.get('api_project');
+  if (project) params.api_project = project;
+  if (mode === 'api') {
+    task.authorization = { actions: data.getAll('actions') };
+    return task;
+  }
   params.website_url = data.get('website_url');
   for (const [name, fields] of Object.entries({ billing, identity })) {
     const group = {};
@@ -148,7 +156,9 @@ export function runAdsDraft(workflow) {
   let environment;
   let running = false;
   fields.task_id.value = crypto.randomUUID();
-  fields.interval.value = workflow.drawflow.nodes.find(n => n.label === 'ads-review')?.data?.intervalSeconds || 15;
+  // Resetting the task form must keep the selected workflow's review interval.
+  fields.interval.defaultValue = workflow.drawflow.nodes.find(n => n.label === 'ads-review')?.data?.intervalSeconds || 15;
+  fields.interval.value = fields.interval.defaultValue;
   fields.source.onchange = () => {
     dialog.querySelector('#am-input').hidden = fields.source.value !== 'form';
     dialog.querySelector('#am-json').hidden = fields.source.value !== 'json';

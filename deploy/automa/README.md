@@ -1,6 +1,10 @@
 # Auto Magic · Automa 本机预览
 
-0.3.0 包含原有的内置表单预览、Gmail 和 Ads 节点，以及独立的 Google Ads 首次开户与验证流程。[运行说明](../../client/README.md#google-ads-开户与验证)包括授权、任务输入和审核续查。
+0.3.4 保留内置表单预览、Gmail 和 Ads 节点，扩展开户向导识别、人工验证回读和 Ads API 接入。API 接入由配套客户端调度，导入工作流 JSON 不能单独运行这部分。[运行说明](../../client/README.md#google-ads-开户与验证)包括授权、任务输入和审核续查。
+
+本地调试请使用 Auto Magic 定制扩展。原版 Automa 不含六个 Ads 节点。管理员首次打开编辑器时，如中控尚未发布流程，会载入内置模板。发布后重新打开，客户端会校验默认版本，扩展按相同节点 ID、连线和审核间隔还原画布并比对摘要。新版本单独保存，保留编辑过的旧草稿。请先保存并关闭其他编辑器窗口，防止旧窗口覆盖修改。
+
+在隔离中控的工作流页面选择 `ads-onboarding.automa.json` 并指定未使用的版本号，即可独立验证发布与同步。工作流版本、Automa 上游版本和扩展版本独立管理。修改图后需重新发布才能用于新任务，已开始的任务按原摘要恢复。
 
 管理员通过客户端的「管理员调试」打开原生 Automa 编辑器，按执行按钮后选择本次参数，可用「导出发布文件」生成仅含节点和连线的工作流定义。初始定义为 [ads-onboarding.automa.json](extension/ads-onboarding.automa.json)。旧广告系列创建节点与首次开户入口分别执行。
 
@@ -37,15 +41,15 @@ uv run --no-sync python -m deploy.automa build
 
 | dist/automa/ 产物 | 用法 |
 | --- | --- |
-| auto-magic-preview-0.3.0.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
-| auto-magic-preview-0.3.0-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
+| auto-magic-preview-0.3.4.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
+| auto-magic-preview-0.3.4-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
 | *.zip.sha256 | 构建机生成的文件校验值。独立核对受信任构建结果，摘要本身不提供发布者身份认证 |
 | preview.automa.json、grouped.automa.json | 普通登记和分组登记的原生工作流。直接导入时使用本机回环测试页，客户端调用时改为扩展内置表单 |
 | ads-onboarding.automa.json | 供管理员编辑和手动发布的开户流程定义，不含任务资料 |
 
 ## 桌面接入
 
-客户端从 [bundle.py](../../client/workflows/bundle.py) 读取受信任的版本与 SHA-256 摘要。源码调试读取 `dist/automa/auto-magic-preview-0.3.0.zip`，打包工具校验后将同一文件放入安装版。构建物有变动时需复核受信构建产物再更新固定摘要。
+客户端从 [bundle.py](../../client/workflows/bundle.py) 读取受信任的版本与 SHA-256 摘要。源码调试读取 `dist/automa/auto-magic-preview-0.3.4.zip`，打包工具校验后将同一文件放入安装版。构建物有变动时需复核受信构建产物再更新固定摘要。
 
 `preview.automa.json` 和 `grouped.automa.json` 分别定义普通、带分组的图。扩展入口 `overlay/desktop.js` 仅接收本机客户端的结构化值。扩展离屏页从包内取图，监听 Automa 终态，从绑定的标签页读回两个值及事件凭据。客户端使用本机 Chromium 调试连接，仅选择固定扩展的服务进程，没有开放接收网页命令的 HTTP 端口。连接逻辑使用 websocket-client，Playwright 仅供独立测试。
 
@@ -61,7 +65,7 @@ AM_TEST_AUTOMA=1 uv run --no-sync python -m pytest -q tests/test_workflows.py te
 
 ```powershell
 $environment = '2069996343'
-$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.3.0.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.3.4.zip -Algorithm SHA256).Hash.ToLowerInvariant()
 # 先将 $sha 与受信构建机的 .sha256 文件比对
 uv run --no-sync python -m deploy.automa hub --environment $environment --sha256 $sha --interactive
 ```

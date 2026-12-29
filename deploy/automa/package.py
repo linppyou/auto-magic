@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 
 VERSION = "1.29.12"
-REVISION = "0.3.0"
+REVISION = "0.3.4"
 NAME = "Auto Magic · Automa 本机预览"
 UPSTREAM = (
     f"https://github.com/AutomaApp/automa/releases/download/v{VERSION}/automa-chrome-v{VERSION}.zip"
@@ -132,6 +132,25 @@ def manifest(original: dict) -> dict:
                 "run_at": "document_idle",
                 "all_frames": True,
             },
+            {
+                "matches": [
+                    "https://ads.google.com/aw/accountaccess/users*",
+                    "https://console.cloud.google.com/projectcreate*",
+                ],
+                "js": ["ads-api-setup.js"],
+                "run_at": "document_idle",
+                "all_frames": False,
+            },
+            {
+                "matches": [
+                    "https://console.cloud.google.com/apis/library/googleads.googleapis.com*",
+                    "https://console.cloud.google.com/apis/api/googleads.googleapis.com/metrics*",
+                    "https://console.cloud.google.com/google/ads-apis/overview*",
+                ],
+                "js": ["ads-cloud.js"],
+                "run_at": "document_idle",
+                "all_frames": False,
+            },
         ],
         "sandbox": original["sandbox"],
         "content_security_policy": {
@@ -148,47 +167,53 @@ def compile_source(root: Path):
         members = [i for i in tar if "business" not in Path(i.name).parts]
         tar.extractall(root, members=members, filter="data")
     tree = root / f"automa-{COMMIT}"
-    subprocess.run(["git", "apply", "--no-index", str(ROOT / "preview.patch")], cwd=tree, check=True)
-    shutil.copyfile(ROOT / "overlay/preview.js", tree / "src/content/preview.js")
-    shutil.copyfile(ROOT / "overlay/gmail-language-page.js", tree / "src/content/gmail-language-page.js")
-    shutil.copyfile(ROOT / "overlay/gmail-language.js", tree / "src/workflowEngine/gmail-language.js")
-    shutil.copyfile(ROOT / "overlay/google-ads.js", tree / "src/workflowEngine/google-ads.js")
-    shutil.copyfile(ROOT / "overlay/ads-language.js", tree / "src/workflowEngine/ads-language.js")
-    shutil.copyfile(ROOT / "overlay/ads-language-page.js", tree / "src/content/ads-language-page.js")
-    shutil.copyfile(ROOT / "overlay/ads-campaign.js", tree / "src/workflowEngine/ads-campaign.js")
-    shutil.copyfile(ROOT / "overlay/ads-campaign-page.js", tree / "src/content/ads-campaign-page.js")
-    shutil.copyfile(ROOT / "overlay/ads-onboarding.js", tree / "src/workflowEngine/ads-onboarding.js")
-    shutil.copyfile(ROOT / "overlay/ads-onboarding-page.js", tree / "src/content/ads-onboarding-page.js")
-    shutil.copyfile(
+    # The pinned source tarball uses LF even on a Windows checkout with autocrlf.
+    patch = (ROOT / "preview.patch").read_bytes().replace(b"\r\n", b"\n")
+    subprocess.run(["git", "apply", "--no-index", "-"], input=patch, cwd=tree, check=True)
+
+    def copy_overlay(source: Path, target: Path) -> None:
+        target.write_bytes(source.read_bytes().replace(b"\r\n", b"\n"))
+
+    copy_overlay(ROOT / "overlay/preview.js", tree / "src/content/preview.js")
+    copy_overlay(ROOT / "overlay/gmail-language-page.js", tree / "src/content/gmail-language-page.js")
+    copy_overlay(ROOT / "overlay/gmail-language.js", tree / "src/workflowEngine/gmail-language.js")
+    copy_overlay(ROOT / "overlay/google-ads.js", tree / "src/workflowEngine/google-ads.js")
+    copy_overlay(ROOT / "overlay/ads-language.js", tree / "src/workflowEngine/ads-language.js")
+    copy_overlay(ROOT / "overlay/ads-language-page.js", tree / "src/content/ads-language-page.js")
+    copy_overlay(ROOT / "overlay/ads-campaign.js", tree / "src/workflowEngine/ads-campaign.js")
+    copy_overlay(ROOT / "overlay/ads-campaign-page.js", tree / "src/content/ads-campaign-page.js")
+    copy_overlay(ROOT / "overlay/ads-onboarding.js", tree / "src/workflowEngine/ads-onboarding.js")
+    copy_overlay(ROOT / "overlay/ads-onboarding-page.js", tree / "src/content/ads-onboarding-page.js")
+    copy_overlay(
         ROOT / "overlay/handlerAdsBusinessOnboarding.js",
         tree / "src/workflowEngine/blocksHandler/handlerAdsBusinessOnboarding.js",
     )
-    shutil.copyfile(
+    copy_overlay(
         ROOT / "overlay/handlerAdsOpenCampaign.js",
         tree / "src/workflowEngine/blocksHandler/handlerAdsOpenCampaign.js",
     )
-    shutil.copyfile(
+    copy_overlay(
         ROOT / "overlay/handlerAdsLanguage.js",
         tree / "src/workflowEngine/blocksHandler/handlerAdsLanguage.js",
     )
-    shutil.copyfile(ROOT / "overlay/google-ads-menu.js", tree / "src/content/google-ads-menu.js")
-    shutil.copyfile(
+    copy_overlay(ROOT / "overlay/google-ads-menu.js", tree / "src/content/google-ads-menu.js")
+    copy_overlay(
         ROOT / "overlay/google-ads-background.js", tree / "src/background/google-ads-background.js"
     )
-    shutil.copyfile(
+    copy_overlay(
         ROOT / "overlay/handlerGmailOpenAds.js",
         tree / "src/workflowEngine/blocksHandler/handlerGmailOpenAds.js",
     )
-    shutil.copyfile(
+    copy_overlay(
         ROOT / "overlay/handlerGmailLanguage.js",
         tree / "src/workflowEngine/blocksHandler/handlerGmailLanguage.js",
     )
-    shutil.copyfile(ROOT / "overlay/preview-policy.js", tree / "src/workflowEngine/preview-policy.js")
-    shutil.copyfile(ROOT / "overlay/desktop.js", tree / "src/background/desktop.js")
-    shutil.copyfile(ROOT / "overlay/run-preview.js", tree / "src/offscreen/run-preview.js")
+    copy_overlay(ROOT / "overlay/preview-policy.js", tree / "src/workflowEngine/preview-policy.js")
+    copy_overlay(ROOT / "overlay/desktop.js", tree / "src/background/desktop.js")
+    copy_overlay(ROOT / "overlay/run-preview.js", tree / "src/offscreen/run-preview.js")
     for name in ("ads-signup.js", "ads-signup-page.js"):
-        shutil.copyfile(ROOT / "overlay" / name, tree / "src/content" / name)
-    shutil.copyfile(ROOT / "overlay/ads-editor.js", tree / "src/service/renderer/ads-editor.js")
+        copy_overlay(ROOT / "overlay" / name, tree / "src/content" / name)
+    copy_overlay(ROOT / "overlay/ads-editor.js", tree / "src/service/renderer/ads-editor.js")
     npm = shutil.which("npm")
     node = shutil.which("node")
     if not npm or not node:
@@ -238,15 +263,17 @@ def build(output: Path = OUTPUT) -> Path:
             "auto-magic.html",
             "auto-magic.js",
             "ads-bridge.js",
+            "ads-api-setup.js",
+            "ads-cloud.js",
             "ads-onboarding.automa.json",
             "form.html",
             "form.js",
             WORKFLOW.name,
             "grouped.automa.json",
         ):
-            files[name] = (SOURCE / name).read_bytes()
+            files[name] = (SOURCE / name).read_bytes().replace(b"\r\n", b"\n")
         files["LICENSE.txt"] = (tree / "LICENSE.txt").read_bytes()
-        files["AGPL-3.0.txt"] = (ROOT / "AGPL-3.0.txt").read_bytes()
+        files["AGPL-3.0.txt"] = (ROOT / "AGPL-3.0.txt").read_bytes().replace(b"\r\n", b"\n")
         files["AUTO-MAGIC-NOTICE.txt"] = (
             f"Auto Magic local preview {REVISION}, internal test build.\n"
             f"Based on Automa {VERSION}: https://github.com/AutomaApp/automa/tree/{COMMIT}\n"

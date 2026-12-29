@@ -2,7 +2,7 @@
 
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -171,6 +171,20 @@ class Environments:
         if hold:
             if status.code == self.api.config.opened and self._ours(hold, status):
                 return Row(code, name, "已打开", "由本客户端打开", "关闭")
+            # A restart loses the ephemeral port map. If HubStudio omits the
+            # PID, preserve the original process for resume_port to revalidate.
+            # This is not sufficient evidence to connect or offer a close action.
+            if (
+                status.code == self.api.config.opened
+                and status.pid is None
+                and hold.state == "OWNED"
+                and hold.marker
+                and hold.marker not in self._ports
+                and hold.pid
+                and hold.created is not None
+                and process_identity(hold.pid, hold.marker) == hold.created
+            ):
+                return Row(code, name, "需检查", "原进程仍在运行，请从原任务继续核对浏览器连接")
             if hold.state != "CHECK":
                 storage.set_hold(self.data_dir, replace(hold, state="CHECK"))
             return Row(code, name, "需检查", "请在 Hubstudio 核实关闭后手动刷新")
@@ -180,8 +194,52 @@ class Environments:
             return Row(code, name, "启动中" if status.code == "1" else "关闭中", "等待 Hubstudio 确认")
         return Row(code, name, "未知", "请在 Hubstudio 核实环境状态后刷新")
 
+    def _authorize_target(self, code: str, expected_group: str | None) -> None:
+        name, group = self.api.environment(code)
+        if expected_group and group != expected_group:
+            raise ClientError("HubStudio 未确认原团队，请切回原账号和团队后再试。")
+        # Partial discovery is never evidence that the full list has loaded.
+        self.names[code] = name
+        self.api.groups[code] = group
+
+    def resume_port(self, hold: Hold, recover: Callable[[], int]) -> int:
+        """Revalidate this launch only. Never classify, release, start or stop a browser."""
+        code = hold.container_code
+        with self._control:
+            if hold.state != "OWNED" or not hold.marker or not hold.pid or hold.created is None:
+                raise ClientError("无法确认原任务的浏览器归属，请先核对原实例。")
+            self._authorize_target(code, hold.group_code or self.api.groups.get(code))
+            group = self.api.groups[code]
+            status = self.api.statuses([code])[code]
+            if status.code in ("1", "2"):
+                raise ClientError("原环境正在启动或关闭，请等待状态稳定后从原任务继续。")
+            if status.code == self.api.config.closed:
+                raise ClientError("原浏览器已关闭，请先核对上次操作和原环境，未重新打开。")
+            if status.code != self.api.config.opened:
+                raise ClientError("HubStudio 未能确认原环境的运行状态，请检查本地 API 后重试。")
+            if status.pid is not None and status.pid != hold.pid:
+                raise ClientError("原环境进程已变化，禁止连接其他实例。")
+            if storage.holds(self.data_dir).get(code) != hold:
+                raise ClientError("原环境占用已变化，请核对原任务后再试。")
+
+        # Discovery may wait for a local browser endpoint. Don't block other
+        # workers or retain the updater lock, and recheck before adopting it.
+        port = recover()
+        with self.operation():
+            if (
+                storage.holds(self.data_dir).get(code) != hold
+                or self.api.groups.get(code) != group
+                or local_listener(port, hold) != hold.pid
+                or process_identity(hold.pid, hold.marker) != hold.created
+            ):
+                raise ClientError("原环境归属或浏览器连接已变化，已停止续跑。")
+            self._ports[hold.marker] = port
+        return port
+
     @contextmanager
-    def _authorized_operation(self, code: str, *, closing: bool):
+    def _authorized_operation(
+        self, code: str, *, closing: bool, targeted: bool = False,
+    ) -> Iterator[Hold | None]:
         # Fetch the current grant outside the lock. Recheck the hold and update
         # marker under the lock before making any request that changes state.
         with storage.operation(self.data_dir):
@@ -190,13 +248,16 @@ class Environments:
                 raise ClientError("无法确认本次启动的实例，已阻止关闭。")
             if not closing and hold:
                 raise ClientError("此环境已有占用记录，请先刷新。")
-        expected = hold.group_code if hold else self.api.groups.get(code)
-        self._load_names()
-        if code not in self.names:
-            raise ClientError("此环境未获授权，请检查权限后刷新。")
-        group = self.api.groups.get(code)
-        if expected and group and group != expected:
-            raise ClientError("Hubstudio 团队已切换，已取消操作。请核实后刷新。")
+        expected = hold.group_code if hold and hold.group_code else self.api.groups.get(code)
+        if targeted:
+            self._authorize_target(code, expected)
+        else:
+            self._load_names()
+            if code not in self.names:
+                raise ClientError("此环境未获授权，请检查权限后刷新。")
+            group = self.api.groups.get(code)
+            if expected and group and group != expected:
+                raise ClientError("Hubstudio 团队已切换，已取消操作。请核实后刷新。")
         with storage.operation(self.data_dir):
             if storage.holds(self.data_dir).get(code) != hold:
                 raise ClientError("环境占用已变化，请刷新后重试。")
@@ -248,7 +309,7 @@ class Environments:
             try:
                 on_close()
             finally:
-                self.close(code, expected=hold)
+                self.close(code, expected=hold, targeted=False)
             if code in storage.holds(self.data_dir):
                 raise ClientError("试跑结束后未能确认环境已关闭。")
 
@@ -273,9 +334,10 @@ class Environments:
         extension: Path | None = None,
         before_open: Callable[[], bool] = lambda: True,
         on_open: Callable[[], None] = lambda: None,
+        targeted: bool = False,
     ) -> tuple[Hold | None, int | None]:
         root = self.data_dir
-        with self._control, self._authorized_operation(code, closing=False):
+        with self._control, self._authorized_operation(code, closing=False, targeted=targeted):
             hold = Hold(self.api.groups.get(code, ""), code, f"--auto-magic-instance={uuid4().hex}")
             storage.set_hold(root, hold)
             try:
@@ -332,9 +394,11 @@ class Environments:
             storage.set_hold(root, replace(hold, state="CHECK"))
             return None, None
 
-    def close(self, code: str, *, expected: Hold | None = None) -> str:
+    def close(self, code: str, *, expected: Hold | None = None, targeted: bool = True) -> str:
         root = self.data_dir
-        with self._control, self._authorized_operation(code, closing=True) as hold:
+        with self._control, self._authorized_operation(
+            code, closing=True, targeted=targeted and expected is not None,
+        ) as hold:
             if expected is not None and hold != expected:
                 raise ClientError("试跑占用已变化，请在 Hubstudio 核实。")
             before = self.api.statuses([code])[code]

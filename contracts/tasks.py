@@ -9,7 +9,10 @@ from .ads_catalog import WORKFLOW_ID
 from .release import version_tuple
 
 TaskId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
-AdsStatus = Literal["completed", "paused", "reviewing", "verified", "rejected", "supplement"]
+AdsStatus = Literal[
+    "completed", "paused", "reviewing", "verified", "rejected", "supplement",
+    "api_pending", "api_approved", "api_denied", "api_test", "api_disabled",
+]
 TaskStatus = Literal["queued", "running", "previewed", "failed", "unknown", "cancelled", AdsStatus]
 AdsStep = Literal[
     "ads_target",
@@ -18,6 +21,7 @@ AdsStep = Literal[
     "ads_billing",
     "ads_verification",
     "ads_review",
+    "ads_api",
 ]
 Step = Literal[
     "queue",

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Local Ads verification fixture</title>
+<header><account-ids><span class="account-info" title="123-456-7890 Ads">123-456-7890</span>
+<span class="email">member@example.test</span></account-ids></header>
+<main><h1>Advertiser verification</h1>
+  <div role="row">Confirm your identity
+    <material-button role="button" aria-label="Start task for identity verification">
+      <button>Start task</button>
+    </material-button>
+  </div>
+</main>
+<aside hidden></aside>
+<script>
+const main = document.querySelector('main');
+const panel = document.querySelector('aside');
+window.clicked = 0;
+main.addEventListener('click', () => { window.clicked++; });
+window.showPanel = () => {
+  main.innerHTML = '<h2>Advertiser verification completed</h2>';
+  panel.hidden = false;
+  panel.innerHTML = '<iframe title="Simulated verification" src="https://payments.google.com/gp/w/u/0/identityverification?source=mock"></iframe>';
+};
+window.hidePanel = () => {
+  panel.hidden = true;
+  main.innerHTML = '<h1>Advertiser verification</h1><p>Loading</p>';
+};
+window.verified = () => {
+  main.innerHTML = '<h1>Advertiser verification completed</h1>';
+};
+</script>
+</html>

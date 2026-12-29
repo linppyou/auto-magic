@@ -3,7 +3,7 @@
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -172,7 +172,11 @@ class Bridge:
 
 
 @contextmanager
-def session(hub: Environments, code: str, *, resume_marker: str | None = None):
+def session(
+    hub: Environments, code: str, *, resume_marker: str | None = None,
+    on_bind: Callable[[str], None] | None = None, require_existing: bool = False,
+    progress: Callable[[str], None] = lambda _: None,
+) -> Iterator[tuple[Bridge, Hold]]:
     """Return a verified port and exclusive environment, keeping the session open on pause."""
     with hub.workflow(code):
         extension = bundle.prepare(hub.data_dir).resolve()
@@ -180,22 +184,44 @@ def session(hub: Environments, code: str, *, resume_marker: str | None = None):
             raise ClientError("插件目录无效。")
         hold = storage.holds(hub.data_dir).get(code)
         if hold:
-            hub.refresh(reload=True)
-            hold = storage.holds(hub.data_dir).get(code)
-        if hold:
-            if hold.marker != resume_marker or code not in hub.names:
-                raise ClientError("此环境已被占用，请从原任务继续，或先在 HubStudio 核对。")
-            port = _recover_port(hold, extension)
-            hub._ports[hold.marker] = port
+            def recover() -> int:
+                progress("正在核对原浏览器进程、调试端口和扩展版本…")
+                return _recover_port(hold, extension)
+
+            try:
+                if not resume_marker or hold.marker != resume_marker or hold.container_code != code:
+                    raise ClientError("此环境已被占用，请从原任务继续，或先在 HubStudio 核对。")
+                progress("正在等待 HubStudio 核对目标环境授权、团队和运行状态…")
+                port = hub.resume_port(hold, recover)
+            except ClientError as exc:
+                if require_existing:
+                    raise transport.Unconfirmed(f"{exc} 上次提交结果待核对，禁止重提。") from None
+                raise
+        elif require_existing:
+            raise transport.Unconfirmed("原环境已丢失，请核对上次操作，禁止另开环境重提。")
         else:
-            hold, port = hub._open(code, extension=extension)
+            def remember() -> None:
+                if on_bind is not None:
+                    opening = storage.holds(hub.data_dir).get(code)
+                    if not opening:
+                        raise ClientError("未能记录启动环境，本次未执行。")
+                    on_bind(opening.marker)
+
+            progress("正在等待 HubStudio 核对目标环境授权并打开浏览器…")
+            hold, port = hub._open(code, extension=extension, on_open=remember, targeted=True)
         if not hold or not port:
             raise ClientError("未能确认开户浏览器连接，请在 HubStudio 核对。")
 
-        def guard():
+        def guard() -> None:
             hub.check_preview(code, port, expected=hold)
 
-        bridge = Bridge(port, guard)
+        progress("正在连接已核验的自动化扩展…")
+        try:
+            bridge = Bridge(port, guard)
+        except ClientError as exc:
+            if require_existing:
+                raise transport.Unconfirmed(f"{exc} 上次提交结果待核对，禁止重提。") from None
+            raise
         try:
             yield bridge, hold
         finally:

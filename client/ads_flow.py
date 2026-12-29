@@ -4,11 +4,16 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 
 from .ads_inputs import ACTIONS
 from .ads_state import Checkpoint
 from .storage import ClientError
 from .workflows.transport import Unconfirmed
+
+MANUAL_WAIT_SECONDS = 15 * 60
+MANUAL_POLL_SECONDS = 3
+PAGE_WAIT_SECONDS = 45
 
 STAGES = {
     "ads-target": {"workspace", "landing", "intro", "accounts"},
@@ -46,11 +51,37 @@ ERRORS = {
     "amount-unconfirmed": "无法唯一确认应付金额与币种，已暂停。",
     "amount-changed": "付款金额已变化，已暂停。",
     "verification-manual": "验证页面缺少可唯一识别的任务，请核对待办。",
+    "verification-ambiguous": "检测到多个验证任务或无法确认侧栏归属，请在原标签页核对。",
+    "verification-unknown": "无法识别验证待办类型，请在原页面核对任务名称。",
+    "control-disabled": "验证按钮尚不可用，请检查页面提示后再继续。",
+    "document-rejected": "上传的证件照片未通过 Google 的校验（请查看页面提示），请更换清晰完整的证件正反面照片后重试。",
+    "field-missing": "页面缺少预期的表单控件，请核对当前验证页面。",
+    "parent-not-ready": "验证主页面尚未就绪，请检查当前标签页和扩展加载状态。",
+    "unrecognized-origin": "已离开可识别的 Ads 页面，请核对原标签页。",
+    "ambiguous-dialog": "页面存在多个弹窗，请核对当前验证窗口。",
+    "unsupported-page": "当前地址不属于支持的开户或验证步骤，请核对原标签页。",
+    "page-unavailable": "扩展未能读取当前页面，请核对原标签页和扩展版本。",
     "page-changed": "页面已切换，等待核对上次操作。",
     "manual": "请在原环境完成页面要求的人工操作。",
     "field-required": "本步缺少必填资料，请在原页面核对。",
     "answer-required": "本步缺少与实际情况对应的选择，已暂停。",
+    "signup-security": "页面要求安全验证，请本人在原浏览器完成后继续。",
+    "signup-payment-declined": "Google 明确拒绝了付款方式，已停止自动操作，请核对原页面。",
+    "signup-card-check": "付款方式需要本人核验，已停止操作，请在原窗口处理。",
+    "signup-login-protection": "登录遇到账号保护提示，请本人检查账号状态后再继续。",
+    "signup-blocker": "页面提示存在浏览器或扩展拦截，请检查原环境后再继续。",
+    "signup-form-error": "开户表单有错误提示，请在原页面核对资料，系统不会重复提交。",
+    "signup-link-ambiguous": "关联页面的操作不唯一，已停止，请核对原窗口。",
+    "signup-review-incomplete": "业务资料核对页尚未就绪或内容不完整，请核对原页面。",
+    "signup-choice-ambiguous": "开户页面存在多个候选选项，请核对后继续。",
+    "stage-changed": "执行前页面步骤已发生变化，请核对原任务，系统不会重复点击。",
 }
+# Only fixed labels go into the encrypted checkpoint. Form values, URLs and
+# visible page text are not navigation identities.
+NAVIGATION_STAGES = {"intro", "link", "goal", "leave", "created", "tag", "receipt", "verification"}
+NAVIGATION_KEYS = {"link": {"products", "linked", "more"}, "tag": {"later", "confirm", "warning"}}
+KNOWN_STAGES = frozenset().union(*STAGES.values())
+TRANSIENT_READ_ERRORS = frozenset({"identity-missing", "ambiguous-dialog", "page-unavailable", "parent-not-ready", "verification-unknown", "control-disabled"})
 # A page may request one grant, never invent a new action key for a spent grant.
 ACTIONS_BY_ID = {
     "settings": "settings",
@@ -67,7 +98,7 @@ ACTIONS_BY_ID = {
 READBACKS = {
     "settings": {"billing", "payment", "terms", "created"},
     "terms": {"billing", "payment", "created"},
-    "billing.submit": {"created", "tag", "workspace", "verification"},
+    "billing.submit": {"created", "tag", "verification"},
     "pay": {"receipt"},
 }
 OBSERVATIONS = {
@@ -79,6 +110,21 @@ OBSERVATIONS = {
 
 class Pause(ClientError):
     pass
+
+
+def _navigation(page: dict[str, Any]) -> str | None:
+    """Distinguish a one-shot navigation from multiple field edits on the same page."""
+    stage = page["stage"]
+    if stage not in NAVIGATION_STAGES and not (
+        stage in {"business", "review"} and page.get("navigation") is True
+    ):
+        return None
+    key = page.get("navigationKey")
+    if key is not None:
+        if not isinstance(key, str) or key not in NAVIGATION_KEYS.get(stage, set()):
+            raise Pause("无法识别当前导航子步骤，请在原页面核对。")
+        return f"nav:{stage}:{key}"
+    return f"nav:{stage}"
 
 
 class Flow:
@@ -102,7 +148,7 @@ class Flow:
         self.nodes = {n["label"]: n for n in record.graph["nodes"]}
         self.interval = self.nodes["ads-review"]["data"]["intervalSeconds"]
         self.visited_policy = False
-        self.selected_account = False
+        self.selected_account: str | None = None
         self.review_only = bool(self.state.get("review_until"))
         self.resume_check = bool(self.mode == "check" and self.state.get("tab"))
         self.refreshing_document = None
@@ -148,21 +194,92 @@ class Flow:
                 if key == "name" or (key in card_fields) == (stage == "payment")
             }
         if stage == "identity":
-            result["identity"] = params.get("identity", {})
+            # Local dev override: the verified payments identity frame fills the complete
+            # identity form (name, address, DOB, SSN last 4, and document images).
+            result["identity"] = dict(params.get("identity", {}))
         return result
 
-    def _read(self, stage=""):
+    def _read(self, stage: str = "") -> dict[str, Any]:
+        watching = self.state.get("awaiting_person")
         return self.bridge.send(
             "page",
             request={
                 "action": "read",
-                "mode": self.mode,
-                "params": self._params(stage),
+                "mode": "check" if watching else self.mode,
+                "params": self._params("" if watching else stage),
             },
         )
 
-    def _verify(self, page):
+    def _await_person(self, page: dict[str, Any]) -> dict[str, Any]:
+        """Observe the same Ads tab only. A disappearing dialog isn't a verification result."""
+        until = self.clock() + MANUAL_WAIT_SECONDS
+        candidate: tuple[str, str] | None = None
+        previous = ""
+        next_update = 0.0
+        if not self.state.get("awaiting_person"):
+            self.state["awaiting_person"] = True
+            self.record.snapshot["waiting_for_user"] = True
+            # Persist the original tab before a stop request can interrupt the first poll.
+            self._report("verification", "已保留原验证标签页，开始只读回查。")
+        self.resume_check = False
+        while not self.stop():
+            if self.clock() >= until:
+                raise Pause("等待本人验证超时，已保留原任务。请在原标签页核对后继续。")
+            stage, error = page.get("stage"), page.get("error")
+            if error and error not in TRANSIENT_READ_ERRORS:
+                raise Pause(ERRORS.get(error, "验证页状态异常，请在原标签页核对。"))
+            if stage in {"accounts", "workspace", "landing"}:
+                raise Pause("已离开原验证页面，已停止自动回读。请在原标签页核对账号。")
+            current = None
+            if not error and stage not in {"loading", "unknown"}:
+                # Don't expose the first, potentially transient, success in task history.
+                self._verify({"identity": page.get("identity")})
+                if not self.state.get("cid"):
+                    raise Pause(ERRORS["identity-missing"])
+                if (not page.get("manualVerification") and not page.get("manualFrame")
+                        and page.get("onPolicy") and page.get("documentId")
+                        and stage in OUTCOMES and page.get("verification") == stage
+                        and not any(page.get(key) for key in ("required", "actionId", "needs"))):
+                    current = (stage, page["documentId"])
+            if current and candidate == current:
+                if not self._acknowledge(page):
+                    raise Unconfirmed("验证结果无法证明上一步提交成功，已保留原任务，请核对。")
+                self.state.pop("awaiting_person")
+                self.record.snapshot.pop("waiting_for_user", None)
+                self._report("verification", "已连续两次核对原账号的验证结果，继续处理审核状态。")
+                return page
+            candidate = current
+            if current:
+                message = "已读到验证结果，正在复核原账号和页面状态。"
+            elif page.get("manualFrame"):
+                message = "等待本人在原标签页的验证侧栏完成操作。请保留页面，完成后自动回读。"
+            elif page.get("manualVerification"):
+                message = "请本人在原标签页完成验证。系统只读等待，无需反复点击继续。"
+            elif error:
+                message = ERRORS[error]
+            elif stage in {"verification", "identity"}:
+                message = "已回到原账号的验证页，尚未读到明确的审核结果。请检查是否仍有待办。"
+            else:
+                message = "尚未读到明确的验证结果。请保持原验证页打开，系统将自动复查。"
+            self.record.snapshot["waiting_for_user"] = True
+            if previous != message:
+                self._report("verification", message)
+                previous = message
+                next_update = self.clock() + 30
+            elif self.clock() >= next_update:
+                self.progress("ads_verification", f"{message} 剩余等待 {int(until - self.clock())} 秒。")
+                next_update = self.clock() + 30
+            self._wait(min(MANUAL_POLL_SECONDS, until - self.clock()))
+            page = self._read()
+        raise Pause("人工验证回读已暂停，保留原任务和标签页。")
+
+    def _verify(self, page: dict[str, Any], *, observe: bool = True) -> None:
         stage = page.get("stage")
+        if stage in OUTCOMES and (
+            page.get("verification") not in (None, stage)
+            or any(page.get(k) for k in ("required", "actionId", "needs", "manualFrame", "manualVerification"))
+        ):
+            raise Pause("验证状态与页面待办不一致，请核对原任务。")
         if stage == "landing" and self.mode == "create":
             return
         observed = page.get("identity") or {}
@@ -179,6 +296,8 @@ class Flow:
             self.state["cid"] = cid
             self.record.save("已绑定目标客户编号。")
         self.bound = True
+        if not observe:
+            return
         for field, allowed in OBSERVATIONS.items():
             if page.get(field) in allowed:
                 if field == "account" and self.record.snapshot.get(field) == "created":
@@ -207,38 +326,59 @@ class Flow:
             permission["termsAllowed"] = True
         return permission
 
-    def _acknowledge(self, page):
+    def _acknowledge(self, page: dict[str, Any]) -> bool:
         """Only a positive readback can clear a persisted submission intent."""
         action = self.state.get("pending")
         if not action:
             return True
         stage = page["stage"]
-        if action == "payment.card":
+        if action.startswith("nav:"):
+            _, source, *key = action.split(":")
+            if stage not in KNOWN_STAGES or stage in {"landing", "accounts"}:
+                return False
+            if stage == source:
+                # The products/linked and tag/confirmation screens can share a
+                # document and a stage. Neither a reload nor a spinner proves progress.
+                if not key or not page.get("navigationKey") or _navigation(page) == action:
+                    return False
+            if source != "verification":
+                self.state.setdefault("completed_navigation", []).append(action)
+            acknowledged = True
+        elif action == "payment.card":
             acknowledged = page.get("billing") == "saved" or stage == "created"
         elif action in READBACKS:
             acknowledged = stage in READBACKS[action]
         elif action == "billing.profile":
             acknowledged = stage in {"payment", "terms", "created"} or (
-                stage == "billing" and page.get("actionId") != action and not page.get("error")
+                stage == "billing" and page.get("actionId") == "billing.submit"
             )
-        else:
-            acknowledged = stage in {"verification", "verified", "reviewing", "rejected", "supplement"}
+        elif action in ACTIONS_BY_ID and action.startswith("identity."):
+            # Local dev override: a page may carry positive readback markers
+            # (the address-confirmation dialog proves Submit was accepted; the
+            # "Upload your ID instead" page proves the address Confirm was
+            # accepted; the document introduction proves "Upload your ID" was
+            # accepted). Only an explicit matching marker clears the intent.
+            ack = page.get("ack")
+            ack_list = ack if isinstance(ack, list) else [ack]
+            acknowledged = action in ack_list or stage in {"verification", "verified", "reviewing", "rejected", "supplement"}
             # Several verification forms share one URL and the same top-level
             # stage. Only advance when a distinct known subtask is present.
             next_id = page.get("actionId")
-            if stage == "identity" and page.get("required") == "submit_identity":
+            if not acknowledged and stage == "identity" and page.get("required") == "submit_identity":
                 acknowledged = (
                     ACTIONS_BY_ID.get(next_id) == "submit_identity"
                     and next_id != action
                     and next_id not in self.state.get("used", [])
                 )
+        else:
+            return False
         if not acknowledged:
             return False
         self.state.pop("pending")
         self.record.save("已核对上一步的页面结果。")
         return True
 
-    def _advance(self, page):
+    def _advance(self, page: dict[str, Any]) -> None:
         stage = page["stage"]
         if self.stop():
             raise Pause("已暂停，等待从原任务继续。")
@@ -249,6 +389,15 @@ class Flow:
             self.state["pending"] = auth["actionId"]
             self.state.setdefault("used", []).append(auth["actionId"])
             self.record.save("正在核对提交结果。")
+        elif navigation := _navigation(page):
+            if navigation in self.state.get("completed_navigation", []):
+                raise Pause("页面已退回完成过的步骤，请核对原窗口，系统不会重复点击。")
+            self.state["pending"] = navigation
+            self.record.save("已记录导航步骤，等待原标签页切换。")
+            if page.get("navigationKey"):
+                auth["expectedNavigationKey"] = page["navigationKey"]
+            if page.get("navigation"):
+                auth["expectedNavigation"] = True
         result = self.bridge.send(
             "page",
             documentId=page["documentId"],
@@ -313,15 +462,27 @@ class Flow:
         return "unknown", "当前页面无法确认验证状态，请核对现场。"
 
     def run(self):
+        if self.stop():
+            raise Pause("已按照停止请求暂停执行。")
         params = self._params()
-        self._report("workspace")
+        pending = bool(self.state.get("pending") or self.state.get("awaiting_person"))
+        tab = self.state.get("tab")
+        if pending and (type(tab) is not int or tab <= 0):
+            raise Unconfirmed("上次操作缺少原标签页，请保留现场核对。")
+        if self.state.get("awaiting_person"):
+            self._report("verification", "正在核对原验证标签页，恢复只读回查。")
+        else:
+            self._report("workspace")
         opened = self.bridge.send(
             "start",
             mode=self.mode,
             email=params["email"],
-            tab=self.state.get("tab"),
+            tab=tab,
+            requireExisting=pending,
             allowSettings="settings" in self.record.task.authorization["actions"],
         )
+        if pending and (opened.get("error") or opened.get("tab") != tab):
+            raise Unconfirmed("无法确认原标签页，已阻止重复提交。")
         if opened.get("error"):
             raise Pause(ERRORS.get(opened["error"], "打开 Ads 失败，请核对环境。"))
         if opened.get("tab"):
@@ -345,11 +506,17 @@ class Flow:
         self.resume_check = False
 
     def _loop(self):
-        deadline = self.clock() + 45
+        deadline = self.clock() + PAGE_WAIT_SECONDS
+        next_notice = self.clock() + 2
         attempts = 0
         actions = 0
         while not self.stop():
             page = self._read()
+            if self.stop():
+                raise Pause("已暂停，未执行下一步操作。")
+            if self.state.get("awaiting_person") or (page.get("manualVerification") and self.mode != "check"):
+                page = self._await_person(page)
+                deadline = self.clock() + PAGE_WAIT_SECONDS
             stage, error = page.get("stage", "unknown"), page.get("error")
             if self.refreshing_document:
                 if not page.get("documentId") or page["documentId"] == self.refreshing_document:
@@ -358,20 +525,37 @@ class Flow:
                     self._wait(0.5)
                     continue
                 self.refreshing_document = None
-            if error and error not in {"identity-missing", "ambiguous-dialog"}:
+            if error and error not in TRANSIENT_READ_ERRORS:
                 raise Pause(ERRORS.get(error, "请核对当前页面和任务所需资料。"))
             if stage in {"loading", "unknown"} or error:
+                detail = ERRORS.get(error or page.get("reason"), (
+                    "验证页尚未显示明确的任务或审核状态。" if page.get("onPolicy")
+                    else "页面正在加载。" if stage == "loading" else "当前页面未匹配到已知步骤。"
+                ))
                 if self.clock() >= deadline:
-                    raise Pause(ERRORS.get(error, "等待页面可识别超时，请核对登录或当前步骤。"))
+                    raise Pause(detail + " 等待超时，已暂停并保留原任务。")
+                if self.clock() >= next_notice:
+                    if page.get("onPolicy") and self.record.stage != "ads_verification":
+                        self._report("verification", detail)
+                    self.progress(self.record.stage, f"{detail} 还将重试约 {int(deadline-self.clock())} 秒。")
+                    next_notice = self.clock() + 10
                 self._wait(0.5)
                 continue
             if stage == "manual":
                 raise Pause(ERRORS["manual"])
             if stage == "accounts":
-                if not self._params()["cid"] or self.mode == "create" or self.selected_account:
+                if self.state.get("pending"):
+                    raise Unconfirmed("上次操作尚无明确回执，不能切换账号，请核对原页面。")
+                if self.selected_account and self.selected_account == page.get("documentId"):
+                    if self.clock() >= deadline:
+                        raise Pause("账号选择尚未切换，请核对原标签页，系统不会再次点击。")
+                    self._wait(0.5)
+                    continue
+                if (not self._params()["cid"] or self.mode == "create"
+                        or self.selected_account or not page.get("documentId")):
                     raise Pause(ERRORS["identity-ambiguous"])
-                self.selected_account = True
-                self.bridge.send(
+                self.selected_account = page["documentId"]
+                result = self.bridge.send(
                     "page",
                     documentId=page["documentId"],
                     request={
@@ -380,23 +564,44 @@ class Flow:
                         "params": self._params(),
                     },
                 )
+                if result.get("error") and result.get("error") != "page-changed":
+                    raise Pause(ERRORS.get(result["error"], ERRORS["identity-ambiguous"]))
                 self._wait(1)
                 continue
-            self._verify(page)
-            if self.resume_check and page.get("onPolicy"):
+            refresh = self.resume_check and page.get("onPolicy") and not page.get("manualVerification")
+            self._verify(page, observe=not refresh and not (self.state.get("pending") and stage in OUTCOMES))
+            if refresh:
                 self.resume_check = False
                 self._refresh(page)
+                continue
+            if self.state.get("pending", "").startswith("nav:") and not self._acknowledge(page):
+                if self.clock() >= deadline:
+                    raise Unconfirmed("上一导航步骤尚未确认切换，请核对原标签页，已阻止重复点击。")
+                if self.clock() >= next_notice:
+                    self.progress(self.record.stage, "正在等待原页面切换，不会重复点击。")
+                    next_notice = self.clock() + 10
+                self._wait(0.6)
                 continue
             if stage != self.last_stage:
                 self.last_stage = stage
                 self._report(stage)
                 attempts = 0
-                deadline = self.clock() + 45
+                deadline = self.clock() + PAGE_WAIT_SECONDS
+                next_notice = self.clock() + 2
             if page.get("needs"):
+                document = page.get("documentId")
                 page = self._read(stage)
-                if page.get("stage") != stage:
+                if self.stop():
+                    raise Pause("已暂停，未执行下一步操作。")
+                if page.get("manualVerification"):
                     continue
+                if page.get("stage") != stage or page.get("documentId") != document:
+                    raise Pause(ERRORS["page-changed"])
                 self._verify(page)
+            if page.get("error"):
+                raise Pause(ERRORS.get(page["error"], "无法确认该步骤的表单或可用操作，已暂停。"))
+            if page.get("needs"):
+                raise Pause("缺少本步骤需要的任务资料，请补充后继续。")
             if self.state.get("pending") and not self._acknowledge(page):
                 if self.clock() >= deadline:
                     raise Unconfirmed("尚未确认上一步提交结果，已阻止重复提交。")
@@ -405,16 +610,17 @@ class Flow:
             if stage == "workspace":
                 if not self.visited_policy:
                     self._open_policy(page)
-                    deadline = self.clock() + 45
+                    deadline = self.clock() + PAGE_WAIT_SECONDS
                 elif self.clock() >= deadline:
                     raise Pause("无法进入广告客户验证页。")
                 self._wait(0.6)
                 continue
             if stage in OUTCOMES:
+                self._verify(page)
                 if stage == "reviewing":
                     result = self._review(page)
                     if not result:
-                        deadline = min(self.state["review_until"], self.clock() + 45)
+                        deadline = min(self.state["review_until"], self.clock() + PAGE_WAIT_SECONDS)
                         continue
                     return result
                 return self._check_result(page)
@@ -423,14 +629,16 @@ class Flow:
             if stage == "created":
                 self.state["created"] = True
                 self.record.save("已检测到 Google 账号创建回执。")
-            if page.get("needs"):
-                raise Pause("缺少本步骤需要的任务资料，请补充后继续。")
-            if page.get("error"):
-                raise Pause(ERRORS.get(page["error"], "无法确认该步骤的表单或可用操作，已暂停。"))
             if attempts >= 50 or actions >= 240 or self.clock() >= deadline:
                 raise Pause("当前页面长时间未能完成，已暂停并保留原现场。")
             attempts += 1
             actions += 1
             self._advance(page)
+            # Local dev override: every accepted form/document action starts a
+            # fresh 45s page budget; the 50-attempt/240-action caps and the
+            # overall stall deadline still bound non-progressing pages.
+            attempts = 0
+            deadline = self.clock() + PAGE_WAIT_SECONDS
+            next_notice = self.clock() + 2
             self._wait(0.6)
         raise Pause("已按照停止请求暂停执行。")

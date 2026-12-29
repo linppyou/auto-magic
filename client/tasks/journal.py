@@ -1,6 +1,7 @@
 """Append-only task history. A row doubles as its own durable, account-bound outbox entry."""
 
 import re
+import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +30,7 @@ STEPS = {
     "ads_billing": "处理账单与开户",
     "ads_verification": "广告客户验证",
     "ads_review": "查询审核状态",
+    "ads_api": "Ads API 接入",
     "close": "释放环境",
     "finish": "结束",
 }
@@ -43,6 +45,11 @@ OUTCOMES = {
     "verified": "已通过验证",
     "rejected": "审核未通过",
     "supplement": "需补充资料",
+    "api_pending": "API 审核中",
+    "api_approved": "API 权限已获批",
+    "api_denied": "Explorer 申请未获批",
+    "api_test": "仅测试权限",
+    "api_disabled": "API 未启用",
 }
 
 
@@ -90,12 +97,26 @@ def enqueue_ads(
     batch_id: str | None = None,
     row_number: int = 1,
 ) -> TaskEvent:
+    # Owned browser sessions may already hold the independent updater lock.
+    with storage.writing(root) as db:
+        return register_ads(db, profile, environment, version, batch_id or uuid4().hex, row_number)
+
+
+def register_ads(
+    db: sqlite3.Connection,
+    profile: Profile,
+    environment: str,
+    version: str,
+    batch_id: str,
+    row: int,
+) -> TaskEvent:
+    """Use the caller's transaction to admit the checkpoint and event atomically."""
     if not re.fullmatch(r"[0-9]{1,32}", environment):
         raise ClientError("请选择有效的浏览器环境。")
     event = TaskEvent(
         run_id=uuid4().hex,
-        batch_id=batch_id or uuid4().hex,
-        row_number=row_number,
+        batch_id=batch_id,
+        row_number=row,
         workflow_id=WORKFLOW_ID,
         version=version,
         sequence=1,
@@ -103,10 +124,7 @@ def enqueue_ads(
         step="queue",
         status="queued",
     )
-    # Called with an owned browser hold. Other environments may be in the
-    # middle of their own Hub startup and holding the updater operation lock.
-    with storage.writing(root) as db:
-        _insert(db, profile, environment, event)
+    _insert(db, profile, environment, event)
     return event
 
 
@@ -148,7 +166,10 @@ def advance(previous: TaskEvent, step: Step, status: TaskStatus, **result) -> Ta
     )
 
 
-def save(root: Path, event: TaskEvent):
+def save(root: Path, event: TaskEvent, *, connection: sqlite3.Connection | None = None) -> None:
+    if connection is not None:
+        _append(connection, event)
+        return
     with storage.writing(root) as db:
         _append(db, event)
 
@@ -157,6 +178,17 @@ def recover(root: Path):
     """Called under app.lock only, before admitting work. Never reconstruct or replay inputs."""
     held = storage.holds(root)
     with storage.writing(root) as db:
+        # A restart must never auto-run an encrypted Ads checkpoint. A row still
+        # waiting in the queue has not opened a browser or performed an action.
+        db.execute(
+            """UPDATE ads_runs SET
+                   stage=CASE status WHEN 'queued' THEN 'queue' ELSE stage END,
+                   status=CASE status WHEN 'queued' THEN 'paused' ELSE 'unknown' END,
+                   message=CASE status WHEN 'queued' THEN '上次中断，尚未启动，请从原任务继续。'
+                           ELSE '上次执行中断，请核对原环境后从原任务继续。' END,
+                   updated=? WHERE status IN ('running','queued')""",
+            (datetime.now(UTC).isoformat(),),
+        )
         rows = db.execute(
             """SELECT e.body,t.container_code FROM tasks t JOIN task_events e
                ON e.run_id=t.run_id AND e.sequence=t.latest WHERE NOT t.finished"""
@@ -164,11 +196,13 @@ def recover(root: Path):
         for body, code in rows:
             last = TaskEvent.model_validate_json(body)
             queued = last.status == "queued"
-            check = not queued and code in held
+            ads = last.workflow_id == WORKFLOW_ID
+            check = not queued and (ads or code in held)
+            interrupted = "paused" if ads else "cancelled"
             final = advance(
                 last,
                 "finish",
-                "cancelled" if queued else "unknown",
+                interrupted if queued else "unknown",
                 error_code="INTERRUPTED",
                 failed_step=last.step,
                 needs_check=check,

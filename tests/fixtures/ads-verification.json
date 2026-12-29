@@ -1,0 +1,23 @@
+[
+  {"text":"Advertiser verification\nIdentity verified","button":"Start task","expected":"required"},
+  {"text":"广告客户验证\n身份验证已通过","button":"开始任务","expected":"required"},
+  {"text":"广告客户验证\n身份验证已通过","label":"开始任务：核对资料","expected":"required"},
+  {"text":"广告客户验证\n广告客户验证已完成","button":"继续任务","expected":"required"},
+  {"text":"广告客户验证\n身份验证已通过","button":"立即付款","expected":"required"},
+  {"text":"Advertiser verification completed","button":"Resume task for business","expected":"required"},
+  {"text":"Advertiser verification\nComplete these tasks to get verified\nIdentity verified","expected":"required"},
+  {"text":"广告客户验证\n完成这些任务以便通过验证\n身份验证已通过","expected":"required"},
+  {"text":"Advertiser verification\nIdentity verified\nSomething went wrong","expected":"manual"},
+  {"text":"广告客户验证\n身份验证已通过\n请稍后重试","expected":"manual"},
+  {"text":"Advertiser verification\nIdentity verified","invalid":true,"expected":"manual"},
+  {"text":"Advertiser verification\nIdentity verified","button":"Start task","hidden":true,"expected":"verified"},
+  {"text":"Advertiser verification\nCompleted tasks","expected":null},
+  {"text":"Advertiser verification\nIdentity verified\nMore information required","expected":"supplement"},
+  {"text":"广告客户验证已完成","expected":"verified"},
+  {"text":"Advertiser verification completed","expected":"verified"},
+  {"text":"广告客户验证\n验证审核中","expected":"reviewing"},
+  {"text":"Advertiser verification\nVerification failed","expected":"rejected"},
+  {"text":"广告客户验证\n需要补充资料","expected":"supplement"},
+  {"text":"Advertiser verification\nCompleted tasks\nquestions about your organization\nEuropean Union political ads\nwho pays for your ads\nconfirmed your SSN number","button":"Reset verification","expected":"verified"},
+  {"text":"Advertiser verification\nCompleted tasks\nquestions about your organization\nEuropean Union political ads\nwho pays for your ads\nconfirmed your SSN number","button":"Reset verification","hidden":true,"expected":null}
+]

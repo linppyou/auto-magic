@@ -12,7 +12,12 @@ from urllib.parse import urlsplit
 from .storage import ClientError
 from .tasks import sheets
 
-MODES = {"create": "首次开户", "resume": "接续开户", "check": "仅检查状态"}
+MODES = {"create": "首次开户", "resume": "接续开户", "check": "仅检查状态", "api": "Ads API 接入"}
+API_ACTIONS = {
+    "create_project": "创建独立 Cloud 项目",
+    "enable_api": "启用 Google Ads API",
+    "apply_explorer": "申请 Explorer 权限",
+}
 ACTIONS = {
     "settings": "确认账号设置",
     "save_payment": "保存付款方式",
@@ -20,6 +25,7 @@ ACTIONS = {
     "submit_billing": "提交账单资料",
     "submit_identity": "提交验证资料",
     "pay": "一次性付款",
+    **API_ACTIONS,
 }
 BILLING = {
     "name": "付款人姓名",
@@ -224,12 +230,12 @@ def parse_request(raw: dict, *, directory: Path | None = None) -> AdsRequest:
     if not re.fullmatch("[0-9]{1,32}", environment):
         raise ClientError("请选择目标环境或提供文本格式的环境 ID。")
     if mode not in MODES:
-        raise ClientError("任务模式应为 create、resume 或 check。")
+        raise ClientError("任务模式应为 create、resume、check 或 api。")
     if version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ClientError("工作流版本应为数字版本号，例如 1.0.0。")
     data = _object(
         raw.get("params", {}),
-        {"email", "cid", "website_url", "billing", "identity", *REGION},
+        {"email", "cid", "website_url", "billing", "identity", "api_project", *REGION},
         "任务参数",
     )
     email = _text(data.get("email", ""), "Google 邮箱", 254).lower()
@@ -244,6 +250,20 @@ def parse_request(raw: dict, *, directory: Path | None = None) -> AdsRequest:
         raise ClientError("首次开户需要指定 Google 邮箱和网站地址。")
     params = {"email": email, "cid": cid.replace("-", "")}
     auth = _authorization(raw.get("authorization", {}))
+    project = _text(data.get("api_project", ""), "Cloud 项目 ID", 30)
+    grants = set(auth["actions"])
+    if project or mode == "api" or grants.intersection(API_ACTIONS):
+        if mode == "check" or not email or (mode == "api" and not cid):
+            raise ClientError("API 接入需要 Google 邮箱，独立任务还需 CID，不能使用仅检查开户模式。")
+        if project != "new" and not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
+            raise ClientError("请填写明确的 Cloud 项目 ID，或用 new 指定新项目。")
+        if ("create_project" in grants) != (project == "new"):
+            raise ClientError("只有 new 项目需要并允许授权创建独立 Cloud 项目。")
+        params["api_project"] = project
+    if mode == "api":
+        if grants.difference(API_ACTIONS) or any(data.get(k) for k in set(data) - set(params)):
+            raise ClientError("独立 API 任务仅接受邮箱、CID、项目和 API 专属授权。")
+        return AdsRequest(task_id, environment, mode, version, params, auth)
     if mode == "check":
         if auth["actions"] or data.get("billing") or data.get("identity") or data.get("website_url"):
             raise ClientError("仅检查状态时请移除提交授权、网站、账单和验证资料。")
@@ -269,10 +289,15 @@ _COLUMNS = {
     "params.website_url": "网站地址",
     **{f"params.billing.{key}": title for key, title in BILLING.items()},
     **{f"params.identity.{key}": title for key, title in IDENTITY.items()},
-    **{f"allow.{key}": f"授权 · {title}" for key, title in ACTIONS.items()},
+    **{f"allow.{key}": f"授权 · {title}" for key, title in ACTIONS.items() if key not in API_ACTIONS},
     "authorization.amount": "付款授权金额",
     "authorization.currency": "付款授权币种",
 }
+_OLD_WIDTH = len(_COLUMNS)
+_COLUMNS.update({
+    "params.api_project": "Cloud 项目 ID（可选）",
+    **{f"allow.{key}": f"授权 · {title}" for key, title in API_ACTIONS.items()},
+})
 
 
 def write_template(path: Path):
@@ -358,10 +383,14 @@ def _from_row(cells):
 
 
 def _sheet_rows(data):
+    width = 0
     for row_number, cells in enumerate(sheets._excel(data), 1):
         if row_number == 1:
-            if cells[: len(_COLUMNS)] != list(_COLUMNS.values()) or any(cells[len(_COLUMNS) :]):
+            width = _OLD_WIDTH if not any(cells[_OLD_WIDTH:]) else len(_COLUMNS)
+            if cells[:width] != list(_COLUMNS.values())[:width] or any(cells[width:]):
                 raise ClientError("请使用 Google Ads 专用任务模板并保留表头。")
+        elif any(cells[width:]):
+            raise ClientError(f"第 {row_number} 行存在没有表头的数据。")
         elif row_number > 10_000:
             raise ClientError("表格行数过多，请删除多余的空行。")
         elif any(c.strip() for c in cells):

@@ -752,12 +752,12 @@ diff --git a/src/utils/getSharedData.js b/src/utils/getSharedData.js
  export function getBlocks() {
 -  return { ...tasks, ...customBlocks() };
 +  const signupBlocks = {
-+    'ads-target': '核对目标与任务模式',
-+    'ads-business': '填写网站与跳过广告系列',
-+    'ads-settings': '核对国家、时区和货币',
-+    'ads-billing': '设置付款资料与账单',
-+    'ads-verification': '处理标签与广告客户验证',
-+    'ads-review': '查询审核结果',
++    'ads-target': '核对目标',
++    'ads-business': '填写网站',
++    'ads-settings': '账号设置',
++    'ads-billing': '账单资料',
++    'ads-verification': '客户验证',
++    'ads-review': '审核结果',
 +  };
 +  const visualSteps = Object.entries(signupBlocks).map(([label, name]) => [label, {
 +    name, description: name, icon: 'riGlobalLine', component: 'BlockBasic',
