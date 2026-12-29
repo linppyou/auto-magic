@@ -31,9 +31,12 @@ from .. import ads_inputs as inputs
 from ..ads_state import RESUMABLE
 from ..storage import ClientError
 from ..tasks import journal
-from .controls import Choice, button, form_row, icon, input_box, label, line
+from .controls import Choice, button, card, form_row, icon, input_box, label, line
 from .environment_picker import EnvironmentPicker
 from .tasks import TaskResources, put, show_timeline, table
+
+ADDRESS_FIELDS = ("street", "city", "state", "zip")
+DEFAULT_PAYMENT_AMOUNT = "50"
 
 
 def _choices(options):
@@ -45,21 +48,23 @@ def _choices(options):
 
 def _material_field(key, title):
     if key in inputs.BOOLEAN_FIELDS:
-        return _choices({None: "未指定", True: "是", False: "否"})
-    if key == "document_type":
-        return _choices({None: "未指定", **inputs.DOCUMENTS})
-    if key in ("front", "back"):
-        choose = button("选择图片…")
+        field = _choices({None: "未指定", True: "是", False: "否"})
+    elif key == "document_type":
+        field = _choices({None: "未指定", **inputs.DOCUMENTS})
+    elif key in ("front", "back"):
+        field = button("选择图片…")
 
         def pick():
-            file, _ = QFileDialog.getOpenFileName(choose, title, "", "图片 (*.jpg *.jpeg *.png)")
+            file, _ = QFileDialog.getOpenFileName(field, title, "", "图片 (*.jpg *.jpeg *.png)")
             if file:
-                choose.setProperty("selected", file)
-                choose.setText("已选择 · 点击更换")
+                field.setProperty("selected", file)
+                field.setText("已选择 · 点击更换")
 
-        choose.clicked.connect(pick)
-        return choose
-    return input_box(password=key in {"card_number", "ssn", "cvv"})
+        field.clicked.connect(pick)
+    else:
+        field = input_box(password=key in {"card_number", "ssn", "cvv"})
+    field.setAccessibleName(title)
+    return field
 
 
 def _read_field(widget):
@@ -253,10 +258,10 @@ class AdsView(QObject):
         environment_row.addWidget(self.env_name, 1)
         form.addLayout(environment_row)
         self.mode = _choices(inputs.MODES)
-        self.mode.setCurrentIndex(self.mode.findData("check"))
         self.mode.setAccessibleName("任务模式")
         self.task_id = input_box("留空自动生成")
-        self.email = input_box("首次开户必填")
+        self.email_label = label("Google 邮箱", "muted")
+        self.email = input_box()
         self.cid = input_box("十位客户编号")
         self.website = input_box("https://example.com")
         self.website_label = label("网站地址", "muted")
@@ -270,7 +275,7 @@ class AdsView(QObject):
         self.account_fields = form_row(
             form,
             [
-                ("Google 邮箱", self.email),
+                (self.email_label, self.email),
                 ("Ads CID", self.cid),
                 (self.email_password_label, self.email_password),
             ],
@@ -278,56 +283,126 @@ class AdsView(QObject):
         self.new_panel, setup = _section()
         self._environment_fields(setup)
         form.addWidget(self.new_panel)
-        self.tabs = QTabBar()
-        self.tabs.setAccessibleName("开户资料")
-        self.tabs.setDrawBase(False)
-        self.tabs.setExpanding(False)
-        form.addWidget(self.tabs)
-        self.materials = []
-        self.groups = {}
-        for name, title, mapping in [
-            ("billing", "付款资料", inputs.BILLING),
-            ("identity", "验证资料", inputs.IDENTITY),
-        ]:
-            page = QWidget()
-            grid = QGridLayout(page)
-            grid.setContentsMargins(0, 0, 0, 6)
-            grid.setHorizontalSpacing(16)
-            grid.setVerticalSpacing(6)
-            self.groups[name] = {}
-            for i, (key, text) in enumerate(mapping.items()):
-                field = _material_field(key, text)
-                field.setAccessibleName(text)
-                self.groups[name][key] = field
-                grid.addWidget(label(text, "muted"), (i // 3) * 2, i % 3)
-                grid.addWidget(field, (i // 3) * 2 + 1, i % 3)
-                grid.setColumnStretch(i % 3, 1)
-            self.tabs.addTab(title)
-            self.materials.append(page)
-            form.addWidget(page)
-        page = QWidget()
-        controls = QGridLayout(page)
-        controls.setContentsMargins(0, 0, 0, 6)
-        controls.setColumnStretch(0, 1)
-        controls.setColumnStretch(1, 1)
-        controls.setVerticalSpacing(14)
+        self.materials, details = _section()
+        form.addWidget(self.materials)
+        self._material_fields(card(details))
+        self._authorization_fields(card(details))
+        self._form_defaults()
+
+    def _material_fields(self, layout):
+        self.groups = {
+            section: {key: _material_field(key, title) for key, title in mapping.items()}
+            for section, mapping in (("billing", inputs.BILLING), ("identity", inputs.IDENTITY))
+        }
+        billing, identity = self.groups["billing"], self.groups["identity"]
+        self.same_name = QCheckBox("付款人与验证人相同")
+        self.same_address = QCheckBox("账单与居住地址相同")
+        line(layout, label("付款与验证资料（按需）", "title"), None, self.same_name, self.same_address)
+        self.identity_name_label = label(inputs.IDENTITY["full_name"], "muted")
+        self.name_fields = form_row(
+            layout,
+            [
+                (inputs.BILLING["name"], billing["name"]),
+                (self.identity_name_label, identity["full_name"]),
+                (inputs.BILLING["street"], billing["street"]),
+            ],
+        )
+        form_row(layout, [(inputs.BILLING[k], billing[k]) for k in ("city", "state", "zip")])
+        self.residence, residence = _section()
+        layout.addWidget(self.residence)
+        form_row(residence, [(inputs.IDENTITY[k], identity[k]) for k in ADDRESS_FIELDS])
+        self.same_name.toggled.connect(self._shared_name)
+        self.same_address.toggled.connect(self.residence.setHidden)
+
+        form_row(layout, [(inputs.BILLING[k], billing[k]) for k in ("card_number", "expiry", "cvv")])
+        form_row(
+            layout, [(inputs.BILLING[k], billing[k]) for k in ("advisor_contact", "email_promotions")]
+        )
+        form_row(
+            layout,
+            [
+                (inputs.IDENTITY[k], identity[k])
+                for k in ("manages_others", "payer_self", "eu_political")
+            ],
+        )
+        form_row(layout, [(inputs.IDENTITY[k], identity[k]) for k in ("dob", "ssn", "document_type")])
+        self.documents, attachments = _section()
+        layout.addWidget(self.documents)
+        self.front_label = label(inputs.IDENTITY["front"], "muted")
+        self.back_label = label(inputs.IDENTITY["back"], "muted")
+        self.document_fields = form_row(
+            attachments, [(self.front_label, identity["front"]), (self.back_label, identity["back"])]
+        )
+        identity["document_type"].currentIndexChanged.connect(self._document_type)
+        self._document_type()
+
+    def _shared_name(self, same):
+        self.identity_name_label.setHidden(same)
+        self.groups["identity"]["full_name"].setHidden(same)
+        self.name_fields.setColumnStretch(1, int(not same))
+        self.name_fields.setColumnStretch(2, 2 if same else 1)
+
+    def _document_type(self):
+        fields = self.groups["identity"]
+        kind = fields["document_type"].currentData()
+        self.documents.setVisible(bool(kind))
+        self.front_label.setText("护照图片" if kind == "passport" else "证件正面")
+        for widget in (self.back_label, fields["back"]):
+            widget.setVisible(kind == "drivers_license")
+        self.document_fields.setColumnStretch(1, int(kind == "drivers_license"))
+        for side in ("front", "back"):
+            fields[side].setProperty("selected", None)
+            fields[side].setText("选择图片…")
+
+    def _authorization_fields(self, layout):
+        self.amount = input_box("精确金额")
+        self.amount.setAccessibleName("一次性付款金额（USD）")
+        self.amount.setMaximumWidth(112)
+        self.grant_status = label("", "count")
+        self.toggle_grants = button("取消全选")
+        self.toggle_grants.setObjectName("link")
+        self.toggle_grants.clicked.connect(self._toggle_grants)
+        line(
+            layout,
+            label("本次预授权", "title"),
+            self.grant_status,
+            self.toggle_grants,
+            None,
+            label("一次性付款金额（USD）", "muted"),
+            self.amount,
+        )
+        controls = QGridLayout()
+        controls.setVerticalSpacing(12)
+        layout.addLayout(controls)
         self.grants = {}
         for i, (key, name) in enumerate(inputs.ACTIONS.items()):
             grant = QCheckBox(name)
             self.grants[key] = grant
-            controls.addWidget(grant, i // 2, i % 2)
-        self.amount = input_box("精确金额，如 10.00")
-        self.amount.setEnabled(False)
+            controls.addWidget(grant, i // 3, i % 3)
+            controls.setColumnStretch(i % 3, 1)
+            grant.toggled.connect(self._grant_status)
         self.grants["pay"].toggled.connect(self.amount.setEnabled)
-        controls.addWidget(label("一次性付款金额（USD）"), 3, 0)
-        controls.addWidget(self.amount, 3, 1)
-        controls.addWidget(
-            label("仅勾选本次允许自动执行的动作，未授权时暂停。", "muted", True), 4, 0, 1, 2
+        layout.addWidget(
+            label("勾选的操作将自动执行。一次性付款须与页面金额和币种完全一致。", "muted", True)
         )
-        self.tabs.addTab("本次预授权")
-        self.materials.append(page)
-        form.addWidget(page)
-        self.tabs.currentChanged.connect(self._fields)
+
+    def _grant_status(self):
+        count = sum(widget.isChecked() for widget in self.grants.values())
+        self.grant_status.setText(f"已选 {count} / {len(self.grants)} 项")
+        self.toggle_grants.setText("取消全选" if count == len(self.grants) else "全选")
+
+    def _toggle_grants(self):
+        select = not all(grant.isChecked() for grant in self.grants.values())
+        for grant in self.grants.values():
+            grant.setChecked(select)
+
+    def _form_defaults(self):
+        self.mode.setCurrentIndex(self.mode.findData("create"))
+        self.same_name.setChecked(True)
+        self.same_address.setChecked(True)
+        for grant in self.grants.values():
+            grant.setChecked(True)
+        self.amount.setText(DEFAULT_PAYMENT_AMOUNT)
 
     def _environment_fields(self, setup):
         self.proxy_type = _choices({key: key for key in inputs.PROXY_TYPES})
@@ -355,8 +430,8 @@ class AdsView(QObject):
             setup,
             [
                 ("代理类型", self.proxy_type),
-                ("代理 IP / 域名", self.proxy_host),
-                ("端口", self.proxy_port),
+                ("代理 IP / 域名（必填）", self.proxy_host),
+                ("端口（必填）", self.proxy_port),
             ],
         )
         form_row(
@@ -428,7 +503,8 @@ class AdsView(QObject):
     def _fields(self):
         source = self.source.currentIndex()
         form = source == Source.FORM
-        can_write = self.mode.currentData() != "check"
+        mode = self.mode.currentData()
+        can_write = mode != "check"
         self.form.setVisible(form)
         self.env.setVisible(not self.creating)
         self.refresh_env.setVisible(not self.creating)
@@ -438,12 +514,14 @@ class AdsView(QObject):
         self.email_password.setVisible(self.creating)
         self.task_fields.setColumnStretch(2, int(can_write))
         self.account_fields.setColumnStretch(2, int(self.creating))
-        self.email.setPlaceholderText("新建环境必填" if self.creating else "首次开户必填")
+        require_email = self.creating or mode == "create"
+        self.email_label.setText("Google 邮箱（必填）" if require_email else "Google 邮箱")
+        self.email.setPlaceholderText("目标邮箱" if require_email else "邮箱或 CID 至少填一项")
+        self.cid.setPlaceholderText("选填，10 位数字" if mode == "create" else "多账号填 10 位")
+        self.website_label.setText("网站地址（必填）" if mode == "create" else "网站地址（按需）")
         self.website.setVisible(can_write)
         self.website_label.setVisible(can_write)
-        self.tabs.setVisible(can_write)
-        for index, panel in enumerate(self.materials):
-            panel.setVisible(can_write and index == self.tabs.currentIndex())
+        self.materials.setVisible(can_write)
         self.import_panel.setVisible(source == Source.FILE)
         self.json.setVisible(source == Source.JSON)
         self.history_panel.setVisible(source == Source.HISTORY)
@@ -566,7 +644,6 @@ class AdsView(QObject):
         for item in [
             self.email,
             self.cid,
-            self.amount,
             self.website,
             self.env_name,
             self.env_group,
@@ -584,11 +661,7 @@ class AdsView(QObject):
                     widget.setText("")
                 elif isinstance(widget, QComboBox):
                     widget.setCurrentIndex(0)
-                else:
-                    widget.setProperty("selected", None)
-                    widget.setText("选择图片…")
-        for grant in self.grants.values():
-            grant.setChecked(False)
+        self._form_defaults()
         self.imported = []
         self.preview.setRowCount(0)
         self.preview.hide()
@@ -760,6 +833,20 @@ class AdsView(QObject):
             self.window._submit("ads-template", lambda: inputs.write_template(Path(file)))
             self._buttons()
 
+    def _form_materials(self):
+        # Resolve sharing at submission so edits and hidden overrides cannot get out of sync.
+        billing = self.groups["billing"]
+        identity = self.groups["identity"].copy()
+        if self.same_name.isChecked():
+            identity["full_name"] = billing["name"]
+        if self.same_address.isChecked():
+            identity.update({key: billing[key] for key in ADDRESS_FIELDS})
+        params = {}
+        for group, fields in (("billing", billing), ("identity", identity)):
+            values = {name: _read_field(widget) for name, widget in fields.items()}
+            params[group] = {k: v for k, v in values.items() if v not in ("", None)}
+        return params
+
     def _request(self):
         if self.source.currentIndex() == Source.JSON:
             return inputs.parse_json_tasks(self.json.toPlainText())
@@ -769,9 +856,7 @@ class AdsView(QObject):
         auth = {}
         if self.mode.currentData() != "check":
             params["website_url"] = self.website.text()
-            for key, fields in self.groups.items():
-                values = {name: _read_field(widget) for name, widget in fields.items()}
-                params[key] = {k: v for k, v in values.items() if v not in ("", None)}
+            params.update(self._form_materials())
             auth["actions"] = [key for key, grant in self.grants.items() if grant.isChecked()]
             if "pay" in auth["actions"]:
                 auth.update(amount=self.amount.text(), currency="USD")

@@ -83,6 +83,7 @@ def test_desktop_form_to_packaged_extension_and_console(
         settle()
         view = window.ads
         assert view.version == "1.0.0" and view.editor.isVisible()
+        view.mode.setCurrentIndex(view.mode.findData("check"))
         view.env.setCurrentIndex(view.env.findData("10001"))
         if create_environment:
             view.env_source.setCurrentIndex(EnvironmentSource.NEW)

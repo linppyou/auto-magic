@@ -51,9 +51,14 @@ def device(tmp_path, monkeypatch):
         keys[origin, key] = data
         return key
 
+    def forget(origin, key):
+        # Two batch workers can both observe the same pending cleanup.
+        keys.pop((origin, key), None)
+        return True
+
     monkeypatch.setattr(vault, "write", write)
     monkeypatch.setattr(vault, "read", lambda origin, key: keys[origin, key])
-    monkeypatch.setattr(vault, "forget", lambda origin, key: keys.pop((origin, key)))
+    monkeypatch.setattr(vault, "forget", forget)
     graph = normalize_graph(json.loads(DEFINITION.read_text()))
     value = {"workflow_id": WORKFLOW_ID, "version": "1.2.3", "digest": graph_digest(graph)}
     catalog = {"revision": 1, "username": "tester", "role": "member", "items": [value]}
@@ -311,10 +316,12 @@ def test_desktop_members_and_admin_see_their_own_controls(device, monkeypatch):
         view = window.ads
         assert view.version == "1.2.3"
         assert view.editor.isHidden()
+        assert view.mode.currentData() == "create"
         view.env.setCurrentIndex(view.env.findData("10001"))
         view.task_id.setText("local-01")
         view.email.setText(TARGET["email"])
         view.cid.setText(TARGET["cid"])
+        view.mode.setCurrentIndex(view.mode.findData("check"))
         assert view._request() == [request("check")]
         device.catalog["role"] = "admin"
         view.sync_button.click()
@@ -323,14 +330,140 @@ def test_desktop_members_and_admin_see_their_own_controls(device, monkeypatch):
         view.mode.setCurrentIndex(view.mode.findData("create"))
         view.website.setText("test.com")
         view.groups["billing"]["name"].setText("holder")
+        assert view.amount.text() == "50" and view.amount.isEnabled()
+        [initial] = view._request()
+        assert initial.authorization == {
+            "actions": list(ads_inputs.ACTIONS),
+            "amount": "50.00",
+            "currency": "USD",
+        }
+        assert initial.params["identity"] == {"full_name": "holder"}
+        view.toggle_grants.click()
+        assert view._request()[0].authorization == {"actions": []}
+        assert not view.amount.isEnabled()
+        view.toggle_grants.click()
+        assert view._request()[0] == initial
+        view.toggle_grants.click()
         view.grants["pay"].setChecked(True)
         view.amount.setText("2.50")
         [task] = view._request()
         assert task.params["billing"] == {"name": "holder"}
         assert task.authorization == {"actions": ["pay"], "amount": "2.50", "currency": "USD"}
         view.clear_button.click()
-        assert not view.amount.text() and not view.grants["pay"].isChecked()
+        assert view.amount.text() == "50" and all(item.isChecked() for item in view.grants.values())
         assert not view.groups["billing"]["name"].text()
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_ads_form_shared_fields_overrides_and_read_only_mode(device, monkeypatch):
+    from test_client_ui import settle
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from client.hubstudio.api import Row
+    from client.ui import Page, Window
+    from client.ui.ads import Source
+
+    app = QApplication.instance() or QApplication(["ads-form"])
+    window = Window(device.root)
+    try:
+        rows = [Row("10001", "测试", "已关闭", "", "打开")]
+        monkeypatch.setattr(window.hub, "refresh", lambda **_: rows)
+        window.show()
+        window.show_page(Page.ADS)
+        settle(app, window)
+        view = window.ads
+        view.choose_environment("10001")
+        view.email.setText(TARGET["email"])
+        view.website.setText("example.test")
+        billing = view.groups["billing"]
+        identity = view.groups["identity"]
+        address = {"street": "Example Street", "state": "CA", "city": "Example City", "zip": "90210"}
+        billing["name"].setText("Example Person")
+        for key, value in address.items():
+            billing[key].setText(value)
+        billing["advisor_contact"].setCurrentIndex(billing["advisor_contact"].findData(False))
+        identity["manages_others"].setCurrentIndex(identity["manages_others"].findData(False))
+        assert billing["name"].isVisible() and identity["dob"].isVisible()
+        assert not identity["full_name"].isVisible() and not identity["street"].isVisible()
+        assert not view.documents.isVisible()
+        [shared] = view._request()
+        assert shared.params["billing"] == dict(address, name="Example Person", advisor_contact=False)
+        assert shared.params["identity"] == dict(
+            address, full_name="Example Person", manages_others=False
+        )
+
+        view.same_address.click()
+        assert identity["street"].isVisible() and not identity["full_name"].isVisible()
+        identity["city"].setText("Home City")
+        assert view._request()[0].params["identity"] == {
+            "full_name": "Example Person",
+            "city": "Home City",
+            "manages_others": False,
+        }
+        view.same_name.click()
+        identity["full_name"].setText("Different Person")
+        view.same_address.click()
+        assert view._request()[0].params["identity"] == dict(
+            address, full_name="Different Person", manages_others=False
+        )
+        view.same_name.click()
+        billing["name"].setText("Updated Person")
+        billing["city"].setText("Updated City")
+        [updated] = view._request()
+        assert updated.params["identity"]["full_name"] == "Updated Person"
+        assert updated.params["identity"]["city"] == "Updated City"
+        assert not set(updated.params["billing"]).intersection({"ssn", "full_name", "manages_others"})
+
+        view.grants["pay"].click()
+        assert not view.amount.isEnabled()
+        view.mode.setCurrentIndex(view.mode.findData("resume"))
+        view.sync(rows, True, False)
+        assert view._request()[0].authorization == {
+            "actions": [key for key in ads_inputs.ACTIONS if key != "pay"]
+        }
+        view.mode.setCurrentIndex(view.mode.findData("check"))
+        assert view.materials.isHidden()
+        [readonly] = view._request()
+        assert readonly.params == {"email": TARGET["email"], "cid": ""}
+        assert readonly.authorization == {"actions": []}
+
+        view.source.setCurrentIndex(Source.JSON)
+        view.json.setPlainText(
+            json.dumps(
+                {
+                    "task_id": "paste-1",
+                    "environment": "10001",
+                    "mode": "resume",
+                    "params": {"cid": TARGET["cid"], "billing": {"name": "File Owner"}},
+                }
+            )
+        )
+        [imported] = view._request()
+        assert imported.authorization == {"actions": []} and imported.params["identity"] == {}
+        view.source.setCurrentIndex(Source.FORM)
+        view.clear_button.click()
+        assert view.mode.currentData() == "create" and view.same_name.isChecked()
+        assert view.same_address.isChecked() and not identity["city"].text()
+        assert not identity["full_name"].text() and view.amount.isEnabled()
+        assert identity["manages_others"].currentData() is None
+        view.mode.setCurrentIndex(view.mode.findData("resume"))
+        view.cid.setText(TARGET["cid"])
+        assert view._request()[0].authorization == {
+            "actions": list(ads_inputs.ACTIONS),
+            "amount": "50.00",
+            "currency": "USD",
+        }
+        document = identity["document_type"]
+        document.setCurrentIndex(document.findData("drivers_license"))
+        assert identity["front"].isVisible() and identity["back"].isVisible()
+        identity["back"].setProperty("selected", "prior-image")
+        document.setCurrentIndex(document.findData("passport"))
+        assert identity["front"].isVisible() and not identity["back"].isVisible()
+        assert not identity["back"].property("selected")
     finally:
         window.shutdown()
         window.close()

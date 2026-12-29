@@ -183,6 +183,8 @@ def test_environment_table_shortcut_picks_exact_id_without_launching(device, mon
         view = window.ads
         assert window.current_page == Page.ADS and view.env.currentData() == "102"
         assert not ads.history(device.root)
+        assert view.mode.currentData() == "create"
+        view.website.setText("example.test")
         view.email.setText(EMAIL)
         view.env_source.setCurrentIndex(EnvironmentSource.NEW)
         view.proxy_host.setFocus()
