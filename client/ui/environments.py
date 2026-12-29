@@ -177,6 +177,7 @@ class EnvironmentCell(QStyledItemDelegate):
 
 class EnvironmentTable(QTableWidget):
     action_requested = Signal(object)
+    task_requested = Signal(object)
     ACTIONS = 4
 
     def __init__(self):
@@ -204,7 +205,7 @@ class EnvironmentTable(QTableWidget):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
-        for column, width in [(1, 126), (2, 90), (3, 158), (4, 112), (5, 104), (6, 116)]:
+        for column, width in [(1, 126), (2, 90), (3, 158), (4, 180), (5, 104), (6, 116)]:
             self.setColumnWidth(column, width)
         self.cellDoubleClicked.connect(self._details)
         self.rows = []
@@ -215,7 +216,7 @@ class EnvironmentTable(QTableWidget):
         super().resizeEvent(event)
         width = self.viewport().width()
         # At smaller widths these fields remain accessible via 详情.
-        for column, minimum in [(3, 620), (5, 730), (6, 840), (7, 1000)]:
+        for column, minimum in [(3, 702), (5, 806), (6, 922), (7, 1070)]:
             self.setColumnHidden(column, width < minimum)
 
     def _details(self, index, column):
@@ -233,7 +234,8 @@ class EnvironmentTable(QTableWidget):
         for index, row in enumerate(visible):
             if index >= len(self.rows) or row != self.rows[index]:
                 self._set_row(index, row)
-            self._controls[index].setEnabled(bool(row.action) and not busy)
+            for control in self._controls[index]:
+                control.setEnabled(bool(row.action) and not busy)
         self.rows = visible
         self._busy = busy
 
@@ -270,6 +272,15 @@ class EnvironmentTable(QTableWidget):
         action.setAccessibleName((row.action or "不可用") + " " + row.name)
         action.clicked.connect(lambda: self.action_requested.emit(row))
         layout.addWidget(action)
+        controls = [action]
+        if row.action == "打开" and row.state == "已关闭":
+            use = button("填入任务")
+            use.setObjectName("link")
+            use.setAccessibleName("填入 Google Ads 任务 " + row.name)
+            use.setToolTip("在 Google Ads 单条任务中选用此环境")
+            use.clicked.connect(lambda: self.task_requested.emit(row))
+            layout.addWidget(use)
+            controls.append(use)
         details = button("详情")
         details.setObjectName("link")
         details.setAccessibleName("详情 " + row.name)
@@ -280,6 +291,6 @@ class EnvironmentTable(QTableWidget):
             previous.hide()
         self.setCellWidget(index, self.ACTIONS, cell)
         if index == len(self._controls):
-            self._controls.append(action)
+            self._controls.append(controls)
         else:
-            self._controls[index] = action
+            self._controls[index] = controls

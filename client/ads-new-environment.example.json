@@ -1,0 +1,16 @@
+{
+  "task_id": "example-new-environment-001",
+  "mode": "create",
+  "new_environment": {
+    "name": "Example store",
+    "proxy_type": "Socks5",
+    "proxy": "192.0.2.10:1080"
+  },
+  "params": {
+    "email": "operator@example.test",
+    "website_url": "https://example.test/"
+  },
+  "authorization": {
+    "actions": []
+  }
+}

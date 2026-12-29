@@ -152,9 +152,10 @@ class Checkpoint:
         sealed = self._seal() if retain else None
         with storage.writing(self.root) as db:
             result = db.execute(
-                """UPDATE ads_runs SET stage=?,status=?,message=?,updated=?,snapshot=?,sealed=?,key_ref=?
-                   WHERE owner=? AND task_id=? AND key_ref=?""",
+                """UPDATE ads_runs SET environment=?,stage=?,status=?,message=?,updated=?,snapshot=?,sealed=?,key_ref=?
+                   WHERE owner=? AND task_id=? AND key_ref=? AND (environment='' OR environment=?)""",
                 (
+                    self.task.environment,
                     self.stage,
                     status,
                     message,
@@ -165,6 +166,7 @@ class Checkpoint:
                     self.owner,
                     self.task.task_id,
                     self.key_ref,
+                    self.task.environment,
                 ),
             )
             if result.rowcount != 1:

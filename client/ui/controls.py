@@ -85,6 +85,7 @@ def form_row(parent, fields):
         layout.addWidget(field, 1, idx)
         layout.setColumnStretch(idx, 1)
     parent.addLayout(layout)
+    return layout
 
 
 def line(parent, *items):

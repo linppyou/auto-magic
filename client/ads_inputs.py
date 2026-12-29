@@ -1,6 +1,7 @@
 """Shared Google Ads task input for the editor, local client, CLI and Excel importer."""
 
 import base64
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -51,6 +52,18 @@ IDENTITY = {
 BOOLEAN_FIELDS = {"manages_others", "payer_self", "eu_political", "advisor_contact", "email_promotions"}
 DOCUMENTS = {"passport": "护照", "drivers_license": "驾照"}
 REGION = {"country": "US", "timezone": "America/Los_Angeles", "currency": "USD"}
+PROXY_TYPES = ("Socks5", "HTTP", "HTTPS")
+ENVIRONMENT_FIELDS = {
+    "name": "新环境名称",
+    "group": "新环境分组",
+    "email_password": "邮箱密码",
+    "proxy_type": "代理类型",
+    "proxy": "代理 IP 快捷输入",
+    "proxy_host": "代理主机",
+    "proxy_port": "代理端口",
+    "proxy_username": "代理账号",
+    "proxy_password": "代理密码",
+}
 MODES_BY_LABEL = {label: key for key, label in MODES.items()}
 MAX_ATTACHMENT = 8 * 1024 * 1024
 MAX_JSON = 24 * 1024 * 1024
@@ -65,6 +78,7 @@ class AdsRequest:
     version: str = ""
     params: dict = field(default_factory=dict, repr=False)
     authorization: dict = field(default_factory=dict, repr=False)
+    new_environment: dict = field(default_factory=dict, repr=False)
 
 
 def _object(value, allowed, label):
@@ -77,6 +91,139 @@ def _text(value, label, length=256):
     if not isinstance(value, str) or len(value) > length or not value.isprintable():
         raise ClientError(f"{label}请使用不超过 {length} 字符的单行文本。")
     return value.strip()
+
+
+def _credential(value, label):
+    # Whitespace can be part of a credential. Preserve it across imports and resume.
+    if not isinstance(value, str) or len(value) > 2048 or not value.isprintable():
+        raise ClientError(f"{label}请使用不超过 2048 字符的单行文本。")
+    return value
+
+
+def _proxy_host(value):
+    host = _text(value, "代理主机", 255)
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+        if ":" not in host:
+            raise ClientError("方括号仅适用于 IPv6 地址。")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        domain = host.removesuffix(".").lower()
+        if (
+            len(domain) > 253
+            or re.fullmatch(r"[0-9.]+", domain)
+            or not all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in domain.split(".")
+            )
+        ):
+            raise ClientError("请核对代理 IP 或主机名。") from None
+        return domain
+    if "%" in host:
+        raise ClientError("代理 IP 请填写有效地址。")
+    return str(address)
+
+
+def is_ipv6_host(value: str) -> bool:
+    try:
+        ipaddress.IPv6Address(value.strip())
+    except ValueError:
+        return False
+    return True
+
+
+def _proxy_parts(data):
+    host = data.get("proxy_host", "")
+    port = data.get("proxy_port", "")
+    username = data.get("proxy_username", "")
+    password = data.get("proxy_password", "")
+    shortcut = data.get("proxy", "")
+    if shortcut != "":
+        if host != "" or port != "":
+            raise ClientError("代理快捷输入和单独的主机、端口只能选填一组。")
+        if not isinstance(shortcut, str) or len(shortcut) > 4400:
+            raise ClientError("请核对代理快捷输入格式。")
+        if is_ipv6_host(shortcut):
+            raise ClientError("IPv6 代理快捷输入请使用 [地址]:端口。")
+        match = re.fullmatch(
+            r"(\[[^\]]+\]|[^:]+):([0-9]{1,5})(?::([^:]+):(.+)|[ \t]*)",
+            shortcut.strip("\r\n").lstrip(),
+        )
+        if not match:
+            raise ClientError("代理格式为 主机:端口 或 主机:端口:账号:密码。")
+        host, port, inline_user, inline_password = match.groups()
+        if inline_user:
+            if username != "" or password != "":
+                raise ClientError("代理快捷输入已含账号和密码，请清空重复字段。")
+            username, password = inline_user, inline_password
+    host = _proxy_host(host)
+    if isinstance(port, str) and re.fullmatch(r"[0-9]{1,5}", port.strip()):
+        port = int(port)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ClientError("代理端口须为 1 至 65535 的整数。")
+    username = _credential(username, "代理账号")
+    password = _credential(password, "代理密码")
+    if bool(username) != bool(password):
+        raise ClientError("需要代理认证时请同时填写代理账号和密码。")
+    return {
+        "proxy_host": host,
+        "proxy_port": port,
+        "proxy_username": username,
+        "proxy_password": password,
+    }
+
+
+def parse_proxy(value: str) -> dict:
+    """Expand a pasted proxy using the same checks as file and JSON inputs."""
+    return _proxy_parts({"proxy": value})
+
+
+def _environment_settings(raw, environment, email):
+    data = _object(raw, ENVIRONMENT_FIELDS, "新建环境")
+    if not data:
+        if not re.fullmatch("[0-9]{1,32}", environment):
+            raise ClientError("请选择目标环境或提供新建环境的邮箱和代理。")
+        return {}
+    if environment:
+        raise ClientError("已有环境 ID 和新建环境配置只能选择一种。")
+    if not email:
+        raise ClientError("新建环境需要指定 Google 邮箱。")
+    name = _text(data.get("name", ""), "新环境名称", 60) or email
+    if len(name) > 60:
+        raise ClientError("邮箱超过 60 字符，请单独填写新环境名称。")
+    group = _text(data.get("group", ""), "新环境分组", 48)
+    if "/" in group or "\\" in group:
+        raise ClientError("请核对新环境分组名称。")
+    kind = _text(data.get("proxy_type", ""), "代理类型", 10) or "Socks5"
+    proxy_type = next((value for value in PROXY_TYPES if kind.lower() == value.lower()), None)
+    if not proxy_type:
+        raise ClientError("代理类型仅支持 Socks5、HTTP 或 HTTPS。")
+    return {
+        "name": name,
+        "group": group,
+        "email_password": _credential(data.get("email_password", ""), "邮箱密码"),
+        "proxy_type": proxy_type,
+        **_proxy_parts(data),
+    }
+
+
+def validate_new_environments(requests, row_numbers=None):
+    """Prevent duplicate creations in a batch before making any HubStudio request."""
+    emails = set()
+    names = set()
+    for index, request in enumerate(requests):
+        if not request.new_environment:
+            continue
+        email = request.params["email"].casefold()
+        name = request.new_environment["name"].casefold()
+        number = row_numbers[index] if row_numbers else index + 1
+        if email in emails:
+            raise ClientError(f"第 {number} 行 · 新建环境的邮箱重复。")
+        if name in names:
+            raise ClientError(f"第 {number} 行 · 新建环境的名称重复。")
+        emails.add(email)
+        names.add(name)
 
 
 def _image(value, label, directory):
@@ -214,15 +361,17 @@ def _website(value):
 
 def parse_request(raw: dict, *, directory: Path | None = None) -> AdsRequest:
     """Validate one task. Only a local file loader may supply its base directory."""
-    _object(raw, {"task_id", "environment", "mode", "version", "params", "authorization"}, "任务")
+    _object(
+        raw,
+        {"task_id", "environment", "new_environment", "mode", "version", "params", "authorization"},
+        "任务",
+    )
     task_id = _text(raw.get("task_id", ""), "任务编号", 64)
     environment = _text(raw.get("environment", ""), "环境 ID", 32)
     mode = _text(raw.get("mode", ""), "任务模式")
     version = _text(raw.get("version", ""), "工作流版本", 64)
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", task_id):
         raise ClientError("请填写唯一任务编号，可用英文、数字、下划线、点和连字符，首位须为字母或数字。")
-    if not re.fullmatch("[0-9]{1,32}", environment):
-        raise ClientError("请选择目标环境或提供文本格式的环境 ID。")
     if mode not in MODES:
         raise ClientError("任务模式应为 create、resume 或 check。")
     if version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
@@ -235,6 +384,7 @@ def parse_request(raw: dict, *, directory: Path | None = None) -> AdsRequest:
     email = _text(data.get("email", ""), "Google 邮箱", 254).lower()
     if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise ClientError("Google 邮箱格式错误。")
+    new_environment = _environment_settings(raw.get("new_environment", {}), environment, email)
     cid = _text(data.get("cid", ""), "Ads CID", 12)
     if cid and not re.fullmatch(r"[0-9]{10}|[0-9]{3}-[0-9]{3}-[0-9]{4}", cid):
         raise ClientError("Ads CID 需要十位数字。")
@@ -255,23 +405,36 @@ def parse_request(raw: dict, *, directory: Path | None = None) -> AdsRequest:
             params["website_url"] = _website(data["website_url"])
         billing, identity = _materials(data, directory)
         params.update(billing=billing, identity=identity)
-    return AdsRequest(task_id, environment, mode, version, params, auth)
+    return AdsRequest(task_id, environment, mode, version, params, auth, new_environment)
 
 
 # Keep the task key and target first. Only fields actually supplied by each
 # row are materialized; an empty consent column grants no action.
-_COLUMNS = {
+_TASK_COLUMNS = {
     "task_id": "任务编号",
     "environment": "环境ID",
     "mode": "任务模式",
     "params.email": "Google 邮箱",
     "params.cid": "Ads CID",
     "params.website_url": "网站地址",
+}
+_DETAIL_COLUMNS = {
     **{f"params.billing.{key}": title for key, title in BILLING.items()},
     **{f"params.identity.{key}": title for key, title in IDENTITY.items()},
     **{f"allow.{key}": f"授权 · {title}" for key, title in ACTIONS.items()},
     "authorization.amount": "付款授权金额",
     "authorization.currency": "付款授权币种",
+}
+_LEGACY_COLUMNS = {**_TASK_COLUMNS, **_DETAIL_COLUMNS}
+_COLUMNS = {
+    **_TASK_COLUMNS,
+    **{f"new_environment.{key}": title for key, title in ENVIRONMENT_FIELDS.items()},
+    **_DETAIL_COLUMNS,
+}
+_CREDENTIAL_COLUMNS = {
+    "new_environment.proxy_username",
+    "new_environment.proxy_password",
+    "new_environment.email_password",
 }
 
 
@@ -295,11 +458,26 @@ def write_template(path: Path):
         column.number_format = "@"
         cell.font = Font(color="FFFFFF", bold=True)
         color = "89602B" if key.startswith(("allow.", "authorization.")) else "087A70"
+        if key.startswith("new_environment."):
+            color = "285A91"
         cell.fill = PatternFill("solid", fgColor=color)
         field_name = key.split(".")[-1]
         options = ()
         hint = key
-        if key == "mode":
+        if key == "environment":
+            hint = "使用已有环境时只填环境 ID。新建时留空，填写 Google 邮箱及蓝色代理列。"
+        elif key == "new_environment.name":
+            hint = "仅新建环境时填写，留空时用 Google 邮箱命名，最多 60 字符。"
+        elif key == "new_environment.group":
+            hint = "选填 HubStudio 中已有的分组名称。"
+        elif key == "new_environment.email_password":
+            hint = "选填。提供时将关联 Gmail 账号，请妥善保管含密码的文件。"
+        elif key == "new_environment.proxy_type":
+            hint = "新建环境时默认 Socks5。"
+            options = PROXY_TYPES
+        elif key == "new_environment.proxy":
+            hint = "主机:端口 或 主机:端口:账号:密码。也可留空，改填右侧独立代理字段。"
+        elif key == "mode":
             options = tuple(MODES.values())
         elif field_name == "document_type":
             options = tuple(DOCUMENTS.values())
@@ -331,12 +509,12 @@ def _boolean(value, field_name):
     raise ClientError(f"{_COLUMNS[field_name]}请填写“是”或“否”。")
 
 
-def _from_row(cells):
-    if any(cells[len(_COLUMNS) :]):
+def _from_row(cells, columns):
+    if any(cells[len(columns) :]):
         raise ClientError("请移除多出的列。")
     raw = {"authorization": {"actions": []}}
-    for path, cell in zip(_COLUMNS, cells):
-        value = cell.strip()
+    for path, cell in zip(columns, cells):
+        value = cell if path in _CREDENTIAL_COLUMNS else cell.strip()
         if not value:
             continue
         if path.startswith("allow."):
@@ -360,19 +538,26 @@ def _from_row(cells):
 def _sheet_rows(data):
     for row_number, cells in enumerate(sheets._excel(data), 1):
         if row_number == 1:
-            if cells[: len(_COLUMNS)] != list(_COLUMNS.values()) or any(cells[len(_COLUMNS) :]):
+            while cells and not cells[-1]:
+                cells.pop()
+            if cells == list(_COLUMNS.values()):
+                columns = _COLUMNS
+            elif cells == list(_LEGACY_COLUMNS.values()):
+                columns = _LEGACY_COLUMNS
+            else:
                 raise ClientError("请使用 Google Ads 专用任务模板并保留表头。")
         elif row_number > 10_000:
             raise ClientError("表格行数过多，请删除多余的空行。")
         elif any(c.strip() for c in cells):
             try:
-                yield row_number, _from_row(cells)
+                yield row_number, _from_row(cells, columns)
             except ClientError as exc:
                 raise ClientError(f"第 {row_number} 行 · {exc}") from None
 
 
 def _validate_rows(rows, directory):
     requests = []
+    row_numbers = []
     seen = set()
     attachment_bytes = 0
     for number, row in rows:
@@ -389,10 +574,12 @@ def _validate_rows(rows, directory):
             if attachment_bytes > MAX_BULK_DATA:
                 raise ClientError("本批次图片编码后超过 64 MiB，请分批导入。")
             requests.append(request)
+            row_numbers.append(number)
         except ClientError as exc:
             raise ClientError(f"第 {number} 行 · {exc}") from None
     if not requests:
         raise ClientError("没有任务，请至少提供一条记录。")
+    validate_new_environments(requests, row_numbers)
     return requests
 
 

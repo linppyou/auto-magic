@@ -6,11 +6,13 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, QStringListModel, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -29,7 +31,8 @@ from .. import ads_inputs as inputs
 from ..ads_state import RESUMABLE
 from ..storage import ClientError
 from ..tasks import journal
-from .controls import Choice, button, form_row, input_box, label, line
+from .controls import Choice, button, form_row, icon, input_box, label, line
+from .environment_picker import EnvironmentPicker
 from .tasks import TaskResources, put, show_timeline, table
 
 
@@ -73,6 +76,11 @@ class Source(IntEnum):
     FILE = 1
     JSON = 2
     HISTORY = 3
+
+
+class EnvironmentSource(IntEnum):
+    EXISTING = 0
+    NEW = 1
 
 
 def _section():
@@ -123,6 +131,9 @@ class AdsView(QObject):
         for name in ["单条任务", "批量导入", "粘贴 JSON", "执行记录"]:
             self.source.addTab(name)
         parent.addWidget(self.source)
+        self.hub_problem = label("", "feedback", True)
+        self.hub_problem.hide()
+        parent.addWidget(self.hub_problem)
 
         self.stats = TaskResources(window.limit)
         self.resource_panel, resources = _section()
@@ -149,7 +160,7 @@ class AdsView(QObject):
         self.summary = label("", "muted", True)
         line(files, self.select_file, self.template, None)
         files.addWidget(self.summary)
-        self.preview = table(["任务编号", "环境 ID", "任务模式", "本次预授权"])
+        self.preview = table(["任务编号", "HubStudio 环境", "任务模式", "本次预授权"])
         self.preview.setMinimumHeight(200)
         self.preview.hide()
         files.addWidget(self.preview)
@@ -158,7 +169,7 @@ class AdsView(QObject):
         self.json.setAccessibleName("任务 JSON")
         self.json.setMinimumHeight(210)
         self.json.setPlaceholderText(
-            "粘贴单条任务或任务数组，包含 task_id、environment、mode、params 和 authorization。"
+            "粘贴单条任务或任务数组。已有环境用 environment，新建环境用 new_environment。"
         )
         parent.addWidget(self.json)
 
@@ -200,6 +211,8 @@ class AdsView(QObject):
         parent.addStretch()
 
         self.source.currentChanged.connect(self._fields)
+        self.env_source.currentChanged.connect(self._fields)
+        self.refresh_env.clicked.connect(lambda: self.window._refresh(manual=True))
         self.mode.currentIndexChanged.connect(self._fields)
         self.env.currentIndexChanged.connect(self._buttons)
         self.json.textChanged.connect(self._buttons)
@@ -219,11 +232,26 @@ class AdsView(QObject):
         self._fields()
 
     def _form_fields(self, form):
-        self.env = Choice()
-        self.env.setAccessibleName("Hubstudio 环境")
-        self.env.setPlaceholderText("选择已关闭的环境")
-        self.env.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.env.setMinimumContentsLength(8)
+        self.env_source = QTabBar()
+        self.env_source.setObjectName("sources")
+        self.env_source.setAccessibleName("环境来源")
+        self.env_source.setDrawBase(False)
+        self.env_source.setExpanding(False)
+        self.env_source.addTab("已有环境")
+        self.env_source.addTab("新建环境")
+        self.env = EnvironmentPicker()
+        self.refresh_env = button("刷新")
+        self.refresh_env.setIcon(icon("refresh"))
+        self.refresh_env.setAccessibleName("刷新环境列表")
+        self.env_name = input_box("环境名称，留空使用 Google 邮箱")
+        self.env_name.setAccessibleName("新环境名称")
+        environment_row = QHBoxLayout()
+        environment_row.setSpacing(10)
+        environment_row.addWidget(self.env_source)
+        environment_row.addWidget(self.env, 1)
+        environment_row.addWidget(self.refresh_env)
+        environment_row.addWidget(self.env_name, 1)
+        form.addLayout(environment_row)
         self.mode = _choices(inputs.MODES)
         self.mode.setCurrentIndex(self.mode.findData("check"))
         self.mode.setAccessibleName("任务模式")
@@ -231,14 +259,25 @@ class AdsView(QObject):
         self.email = input_box("首次开户必填")
         self.cid = input_box("十位客户编号")
         self.website = input_box("https://example.com")
-        form_row(
-            form, [("Hubstudio 环境", self.env), ("任务模式", self.mode), ("任务编号", self.task_id)]
-        )
         self.website_label = label("网站地址", "muted")
-        form_row(
+        self.email_password_label = label("HubStudio 关联邮箱密码（选填）", "muted")
+        self.email_password = input_box("留空时在浏览器登录", password=True)
+        self.email_password.setAccessibleName("邮箱密码")
+        self.task_fields = form_row(
             form,
-            [("Google 邮箱", self.email), ("Ads CID", self.cid), (self.website_label, self.website)],
+            [("任务模式", self.mode), ("任务编号", self.task_id), (self.website_label, self.website)],
         )
+        self.account_fields = form_row(
+            form,
+            [
+                ("Google 邮箱", self.email),
+                ("Ads CID", self.cid),
+                (self.email_password_label, self.email_password),
+            ],
+        )
+        self.new_panel, setup = _section()
+        self._environment_fields(setup)
+        form.addWidget(self.new_panel)
         self.tabs = QTabBar()
         self.tabs.setAccessibleName("开户资料")
         self.tabs.setDrawBase(False)
@@ -290,11 +329,116 @@ class AdsView(QObject):
         form.addWidget(page)
         self.tabs.currentChanged.connect(self._fields)
 
+    def _environment_fields(self, setup):
+        self.proxy_type = _choices({key: key for key in inputs.PROXY_TYPES})
+        self.proxy_host = input_box("IP 或主机名")
+        self.proxy_port = input_box("1–65535")
+        self.proxy_username = input_box("选填")
+        self.proxy_password = input_box("选填", password=True)
+        self.env_group = input_box("留空使用默认分组")
+        self.group_names = QStringListModel(self)
+        groups = QCompleter(self.group_names, self.env_group)
+        groups.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        groups.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.env_group.setCompleter(groups)
+        self.paste_proxy = button("粘贴代理")
+        self.paste_proxy.setObjectName("link")
+        self.paste_proxy.clicked.connect(self._paste_proxy)
+        line(
+            setup,
+            label("代理设置", "title"),
+            label("IP:端口 或 IP:端口:账号:密码", "muted"),
+            None,
+            self.paste_proxy,
+        )
+        form_row(
+            setup,
+            [
+                ("代理类型", self.proxy_type),
+                ("代理 IP / 域名", self.proxy_host),
+                ("端口", self.proxy_port),
+            ],
+        )
+        form_row(
+            setup,
+            [
+                ("代理账号", self.proxy_username),
+                ("代理密码", self.proxy_password),
+                ("环境分组", self.env_group),
+            ],
+        )
+        self.proxy_host.textChanged.connect(self._protect_proxy_input)
+        self.proxy_host.editingFinished.connect(self._expand_proxy)
+
+    def _protect_proxy_input(self, text):
+        # Mask a possible inline password while typing. Splitting on the first
+        # password character would append all remaining characters to the host.
+        mode = QLineEdit.EchoMode
+        suffix = text.partition("]")[2] if text.startswith("[") else text
+        sensitive = suffix.count(":") >= 3 and not inputs.is_ipv6_host(text)
+        self.proxy_host.setEchoMode(mode.Password if sensitive else mode.Normal)
+
+    def _expand_proxy(self):
+        value = self.proxy_host.text()
+        if ":" not in value or inputs.is_ipv6_host(value):
+            return
+        try:
+            parts = inputs.parse_proxy(value)
+        except ClientError:
+            return
+        self._set_proxy(parts)
+
+    def _paste_proxy(self):
+        try:
+            self._set_proxy(inputs.parse_proxy(QApplication.clipboard().text()))
+        except ClientError as exc:
+            self.notice.setText(str(exc))
+            return
+        self.notice.setText("已填入代理，请核对类型和端口。")
+
+    def _set_proxy(self, parts):
+        self.proxy_host.setText(parts["proxy_host"])
+        self.proxy_port.setText(str(parts["proxy_port"]))
+        self.proxy_username.setText(parts["proxy_username"])
+        self.proxy_password.setText(parts["proxy_password"])
+
+    def _new_options(self):
+        self._expand_proxy()
+        return {
+            "name": self.env_name.text(),
+            "group": self.env_group.text(),
+            "email_password": self.email_password.text(),
+            "proxy_type": self.proxy_type.currentData(),
+            "proxy_host": self.proxy_host.text(),
+            "proxy_port": self.proxy_port.text(),
+            "proxy_username": self.proxy_username.text(),
+            "proxy_password": self.proxy_password.text(),
+        }
+
+    def choose_environment(self, code: str):
+        self.source.setCurrentIndex(Source.FORM)
+        self.env_source.setCurrentIndex(EnvironmentSource.EXISTING)
+        self.env.setCurrentIndex(self.env.findData(code))
+        self.env.setFocus()
+
+    @property
+    def creating(self):
+        return self.env_source.currentIndex() == EnvironmentSource.NEW
+
     def _fields(self):
         source = self.source.currentIndex()
         form = source == Source.FORM
         can_write = self.mode.currentData() != "check"
         self.form.setVisible(form)
+        self.env.setVisible(not self.creating)
+        self.refresh_env.setVisible(not self.creating)
+        self.env_name.setVisible(self.creating)
+        self.new_panel.setVisible(self.creating)
+        self.email_password_label.setVisible(self.creating)
+        self.email_password.setVisible(self.creating)
+        self.task_fields.setColumnStretch(2, int(can_write))
+        self.account_fields.setColumnStretch(2, int(self.creating))
+        self.email.setPlaceholderText("新建环境必填" if self.creating else "首次开户必填")
         self.website.setVisible(can_write)
         self.website_label.setVisible(can_write)
         self.tabs.setVisible(can_write)
@@ -317,17 +461,23 @@ class AdsView(QObject):
         history = source == Source.HISTORY
         running = bool(self.window._active & {"ads-run", "ads-editor"})
         self.sync_button.setEnabled(logged and enabled)
-        available = enabled and self._ready and bool(self.env.currentData())
-        self.editor.setVisible(self.authorized and single)
+        available = enabled and self._ready and bool(self.env.currentData()) and not self.creating
+        self.refresh_env.setEnabled(enabled and "refresh" not in self.window._active)
+        self.editor.setVisible(self.authorized and single and not self.creating)
         self.editor.setEnabled(available and self.authorized and logged)
         self.resource_panel.setVisible(not single or running)
         self.stats.limit.setEnabled(enabled)
         self.run.setVisible(not history and not running)
         self.clear_button.setVisible(not history and not running)
-        self.run.setText("执行任务" if single else "开始执行")
+        action = "新建并执行" if self.creating else "执行任务"
+        if source == Source.FILE and any(task.new_environment for task in self.imported):
+            action = "新建环境并执行"
+        elif not single:
+            action = "开始执行"
+        self.run.setText(action)
         self.run.setEnabled(
             bool(enabled and logged and self._ready and self.version)
-            and (not single or available)
+            and (not single or self.creating or available)
             and (source != Source.FILE or bool(self.imported))
             and (source != Source.JSON or not self.json.document().isEmpty())
             and not history
@@ -403,20 +553,31 @@ class AdsView(QObject):
     def sync(self, rows, ready, locked):
         self._ready = ready
         self._locked = locked
-        options = [(row.code, row.name) for row in rows if row.action == "打开"]
-        if options != getattr(self, "_options", None):
-            self._options = options
-            previous = self.env.currentData()
-            self.env.clear()
-            for code, name in options:
-                self.env.addItem(f"{name} · {code}", code)
-            self.env.setCurrentIndex(self.env.findData(previous))
+        self.hub_problem.setText(self.window._last_hub_error)
+        self.hub_problem.setVisible(bool(self.window._last_hub_error))
+        self.env.set_rows(rows)
+        groups = sorted({row.details.group for row in rows if row.details.group})
+        if groups != self.group_names.stringList():
+            self.group_names.setStringList(groups)
         self._buttons()
 
     def _clear(self):
         self.task_id.clear()
-        for item in [self.email, self.cid, self.amount, self.website]:
+        for item in [
+            self.email,
+            self.cid,
+            self.amount,
+            self.website,
+            self.env_name,
+            self.env_group,
+            self.email_password,
+            self.proxy_host,
+            self.proxy_port,
+            self.proxy_username,
+            self.proxy_password,
+        ]:
             item.setText("")
+        self.proxy_type.setCurrentIndex(0)
         for group in self.groups.values():
             for widget in group.values():
                 if isinstance(widget, QLineEdit):
@@ -441,6 +602,8 @@ class AdsView(QObject):
 
     def change_profile(self):
         self._clear()
+        self.env.setCurrentIndex(-1)
+        self.env_source.setCurrentIndex(EnvironmentSource.EXISTING)
         self.authorized = False
         self.editor.hide()
         self.version = ""
@@ -538,7 +701,7 @@ class AdsView(QObject):
                 for i, record in enumerate(records):
                     values = [
                         record["task_id"],
-                        record["environment"],
+                        record["environment"] or "等待创建",
                         inputs.MODES[record["mode"]],
                         journal.STEPS[record["stage"]],
                         journal.OUTCOMES[record["status"]],
@@ -566,10 +729,19 @@ class AdsView(QObject):
             put(
                 self.preview,
                 i,
-                [task.task_id, task.environment, inputs.MODES[task.mode], grants or "无"],
+                [
+                    task.task_id,
+                    task.environment or "新建 · " + task.new_environment["name"],
+                    inputs.MODES[task.mode],
+                    grants or "无",
+                ],
             )
         self.preview.setVisible(bool(self.imported))
-        self.summary.setText(error or f"已校验 {len(self.imported)} 条任务，同一环境按顺序执行。")
+        new_count = sum(bool(task.new_environment) for task in self.imported)
+        message = f"已校验 {len(self.imported)} 条任务，同一环境按顺序执行。"
+        if new_count:
+            message += f" 本批将新建 {new_count} 个环境。"
+        self.summary.setText(error or message)
 
     def _choose(self):
         file, _ = QFileDialog.getOpenFileName(
@@ -606,7 +778,8 @@ class AdsView(QObject):
         return [
             inputs.parse_request(
                 {
-                    "environment": self.env.currentData(),
+                    "environment": "" if self.creating else self.env.currentData() or "",
+                    "new_environment": self._new_options() if self.creating else {},
                     "task_id": self.task_id.text() or uuid4().hex,
                     "mode": self.mode.currentData(),
                     "params": params,
@@ -745,6 +918,7 @@ class AdsView(QObject):
                 )
             self.reload()
             self.window._hub_ready = False
+            self.window._next_list_load = 0.0
             self.window._render()
             self.window._refresh()
             self.window._send_events()

@@ -8,10 +8,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from test_ads_signup_live import chromium as chromium
 from test_ads_signup_live import prepared_tab
 from test_delivery import system as system
+from test_hub_provision import EMAIL, TestHub
 
 from client import ads, ads_browser, ads_catalog, reporting, storage
 from client.ads_inputs import parse_request
@@ -24,34 +26,45 @@ CATALOG = "admin/workflows/ads-onboarding"
 @pytest.mark.skipif(
     os.environ.get("AM_TEST_AUTOMA") != "1", reason="requires built extension and Chromium"
 )
-def test_desktop_form_to_packaged_extension_and_console(system, chromium, monkeypatch):
+@pytest.mark.parametrize("create_environment", [False, True])
+def test_desktop_form_to_packaged_extension_and_console(
+    system, chromium, monkeypatch, create_environment
+):
     """One click across the real Qt form, local executor, MV3 bundle and task API."""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
 
-    from client.hubstudio.api import Row
+    from client.hubstudio.api import LocalAPI, Row
     from client.tasks.resources import Sample
     from client.ui import Window
+    from client.ui.ads import EnvironmentSource
 
     publish(system, 0, "1.0.0")
     context, bridge = chromium
     page, tab = prepared_tab(context)
     page.evaluate("render('verification');render('verified')")
+    if create_environment:
+        page.locator(".email").evaluate("(el, email) => el.textContent = email", EMAIL)
+    expected = "42" if create_environment else "10001"
 
     class FixtureBrowser:
         def send(self, op, **payload):
+            assert "test-mail-password" not in str(payload)
+            assert "test-proxy-password" not in str(payload)
             if op == "start":
                 payload["tab"] = tab
             return bridge.send(op, **payload)
 
     @contextmanager
     def session(hub, code, resume_marker=None):
-        assert code == "10001"
+        assert code == expected
         yield FixtureBrowser(), SimpleNamespace(marker="temporary")
 
     monkeypatch.setattr(ads_browser, "session", session)
     app = QApplication.instance() or QApplication([])
     window = Window(system.data)
+    fake = TestHub()
+    window.hub.api = LocalAPI(transport=httpx.MockTransport(fake))
     monkeypatch.setattr(window.hub, "refresh", lambda **kw: [Row("10001", "测试", "已关闭", "", "打开")])
     monkeypatch.setattr(window.hub, "close", lambda *args, **kwargs: "closed")
     monkeypatch.setattr(window.monitor, "read", lambda **kwargs: Sample(5, 4096, 8192))
@@ -71,6 +84,17 @@ def test_desktop_form_to_packaged_extension_and_console(system, chromium, monkey
         view = window.ads
         assert view.version == "1.0.0" and view.editor.isVisible()
         view.env.setCurrentIndex(view.env.findData("10001"))
+        if create_environment:
+            view.env_source.setCurrentIndex(EnvironmentSource.NEW)
+            assert not view.editor.isVisible() and not view.env.isVisible()
+            assert view.run.text() == "新建并执行"
+            view.email.setText(EMAIL)
+            view.email_password.setText("test-mail-password")
+            view.proxy_host.setText("proxy.example.test:1080:test-login:test-proxy-password")
+            view.proxy_host.editingFinished.emit()
+            assert view.proxy_port.text() == "1080"
+            assert view.proxy_password.text() == "test-proxy-password"
+            assert view._request()[0].environment == ""
         view.task_id.setText("desk-check")
         view.cid.setText("1234567890")
         assert view.run.isEnabled()
@@ -79,10 +103,14 @@ def test_desktop_form_to_packaged_extension_and_console(system, chromium, monkey
         settle()
         assert len(view.records) == 1 and view.records[0]["status"] == "verified", view.notice.text()
         assert view.table.item(0, 4).text() == "已通过验证"
+        assert view.table.item(0, 1).text() == expected
+        assert not view.email_password.text() and not view.proxy_password.text()
+        assert len(fake.writes) == (2 if create_environment else 0)
         assert not view.cid.text() and page.evaluate("steps.length") == 0
         uploaded = system.api.get("dashboard/tasks").raise_for_status()
         assert uploaded.json()["total"] == 1 and uploaded.json()["items"][0]["status"] == "verified"
         assert "desk-check" not in uploaded.text and "1234567890" not in uploaded.text
+        assert EMAIL not in uploaded.text and "proxy.example.test" not in uploaded.text
     finally:
         window.shutdown()
         window.close()

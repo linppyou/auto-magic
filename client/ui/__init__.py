@@ -69,6 +69,7 @@ class Window(Desktop):
         self.group_filter.changed.connect(self._render)
         self.status_filter.changed.connect(self._render)
         self.table.action_requested.connect(self._act)
+        self.table.task_requested.connect(self._use_for_ads)
         self.check_button.clicked.connect(lambda: self._check(manual=True))
         self.check_button.setEnabled(bool(self.profile.token_ref))
         self.check_timer = QTimer(self)
@@ -390,7 +391,14 @@ class Window(Desktop):
                 self._manual_pending or "refresh" in self._active,
             )
         if self.ads:
-            self.ads.sync(self._rows, self._hub_ready, locked)
+            self.ads.sync(self._rows, self._hub_ready and not self._last_hub_error, locked)
+
+    def _use_for_ads(self, row: Row):
+        if row not in self._rows or row.action != "打开" or not self._hub_ready:
+            self.hub_note.setText("环境状态已变化，请刷新后重选。")
+            return
+        self.show_page(Page.ADS)
+        self.ads.choose_environment(row.code)
 
     def _load_history(self):
         try:

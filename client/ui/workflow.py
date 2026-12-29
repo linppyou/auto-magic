@@ -5,7 +5,6 @@ from datetime import datetime
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QComboBox,
     QHeaderView,
     QProgressBar,
     QTableWidget,
@@ -14,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from .. import workflows
 from .controls import Choice, button, card, form_row, input_box, label, line
+from .environment_picker import EnvironmentPicker
 
 
 class WorkflowView:
@@ -21,13 +21,8 @@ class WorkflowView:
         setup = card(body)
         self.refresh = button("刷新环境")
         line(setup, label("运行配置", "title"), None, self.refresh)
-        self.environment = Choice()
+        self.environment = EnvironmentPicker()
         self.environment.setAccessibleName("浏览器环境")
-        self.environment.setPlaceholderText("请选择已关闭的环境")
-        self.environment.setMinimumContentsLength(12)
-        self.environment.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
         self.flow = Choice()
         self.flow.setAccessibleName("工作流")
         for key, name in workflows.FLOWS.items():
@@ -78,7 +73,6 @@ class WorkflowView:
         history.addWidget(self.empty)
         history.addWidget(self.recent)
         body.addStretch()
-        self.rows = []
         self.available = False
         self.locked = False
         self.refreshing = False
@@ -88,16 +82,7 @@ class WorkflowView:
         self.update()
 
     def sync(self, rows, ready, locked, refreshing, problem):
-        if self.rows != rows:
-            self.rows = list(rows)
-            selected = self.environment.currentData()
-            self.environment.blockSignals(True)
-            self.environment.clear()
-            for row in rows:
-                if row.action == "打开":
-                    self.environment.addItem(f"{row.name}  ·  {row.code}", row.code)
-            self.environment.setCurrentIndex(self.environment.findData(selected) if selected else -1)
-            self.environment.blockSignals(False)
+        self.environment.set_rows(rows)
         self.available, self.locked = ready, locked
         self.refreshing, self.problem = refreshing, problem
         self.update()

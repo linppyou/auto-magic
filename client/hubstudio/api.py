@@ -1,5 +1,6 @@
 """Local API for a shared desktop or command-line environment controller."""
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -11,6 +12,8 @@ import httpx
 
 from ..reporting import origin
 from ..storage import ClientError, HubSettings
+
+_PROVISION_MARKER = re.compile(r"^Auto Magic · [0-9a-f]{32}$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -59,7 +62,7 @@ class EnvironmentDetails:
             labels=tuple(
                 label.strip()[:80] for label in labels if isinstance(label, str) and label.strip()
             ),
-            remark=text("remark", 2048),
+            remark=_PROVISION_MARKER.sub("", text("remark", 2048)).strip(),
             core=_id(item.get("coreVersion"))[:32],
             system="macOS" if system == "Mac OS X" else system,
             proxy_type=text("proxyTypeName"),
@@ -167,6 +170,10 @@ class LocalAPI:
                 raise ValueError
             data = result.get("data")
             _check_result(_id(result.get("code")), result)
+            if path == "group/list" and isinstance(data, list):
+                data = {"list": data}
+            elif path == "container/add-account" and data is True:
+                data = {}
             if not isinstance(data, dict):
                 raise ValueError
             _check_result(_id(data.get("statusCode", 0)), data)
@@ -212,6 +219,45 @@ class LocalAPI:
         self.groups = groups
         self.details = details
         return visible
+
+    def list_groups(self) -> list[str]:
+        rows = self._request("group/list", {}).get("list")
+        if not isinstance(rows, list):
+            raise HubError("Hubstudio 未返回环境分组列表。")
+        return [
+            row["tagName"].strip()
+            for row in rows
+            if isinstance(row, dict) and isinstance(row.get("tagName"), str) and row["tagName"].strip()
+        ]
+
+    def provision_environment(
+        self,
+        *,
+        email: str,
+        proxy: dict,
+        marker: str,
+        checkpoint: Callable[[str, str], None],
+        password: str = "",
+        name: str = "",
+        group: str = "",
+        code: str = "",
+        pending: str = "",
+        team: str = "",
+    ) -> str:
+        """Create once, then reconcile the exact task-owned environment on retry."""
+        from .provision import Provision
+
+        return Provision(
+            self,
+            email=email,
+            proxy=proxy,
+            marker=marker,
+            checkpoint=checkpoint,
+            password=password,
+            name=name or email,
+            group=group,
+            team=team,
+        ).run(code, pending)
 
     def statuses(self, codes) -> dict[str, Status]:
         # Worker ownership checks can overlap a slow browser/start call.

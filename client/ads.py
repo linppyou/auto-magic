@@ -19,7 +19,7 @@ from contracts.ads_catalog import graph_digest, normalize_graph
 
 from . import ads_browser, ads_catalog, storage
 from .ads_flow import Flow
-from .ads_inputs import AdsRequest, parse_request
+from .ads_inputs import AdsRequest, parse_request, validate_new_environments
 from .ads_state import RESUMABLE, Checkpoint, enqueue, find
 from .ads_state import history as history
 from .hubstudio import Environments
@@ -125,12 +125,75 @@ def _run(record: Checkpoint, profile: Profile, bridge, progress: Callable, stop:
     return result
 
 
+def _provision(
+    record: Checkpoint, profile: Profile, progress: Callable, stop: Callable, hub: Environments
+):
+    """Resolve a new environment once, before entering the normal execution path."""
+    setup = record.state.setdefault("provision", {"marker": uuid4().hex})
+    configuration = record.task.new_environment or setup["configuration"]
+    messages = {
+        "creating": "正在创建 HubStudio 环境…",
+        "created": "已创建环境，正在核对代理和分组…",
+        "binding": "正在关联 Gmail 账号…",
+        "ready": "已核对新环境、代理和 Gmail 账号。",
+        "manual": "已核对新环境和代理，如需登录，请在新环境中完成。",
+    }
+
+    def check_owner():
+        if stop() or storage.profile(record.root) != profile:
+            raise ClientError("环境准备已暂停，请从原任务继续。")
+
+    def checkpoint(phase: str, code: str):
+        if phase in ("creating", "binding"):
+            check_owner()
+        if code:
+            if record.task.environment and record.task.environment != code:
+                raise ClientError("HubStudio 返回了不同的环境，请核对原任务。")
+            if not record.task.environment:
+                # The environment is also authenticated data for the encrypted
+                # payload. Rebind the two in the same SQLite update.
+                record.task = replace(record.task, environment=code, new_environment={})
+                setup["configuration"] = configuration
+            setup["team"] = hub.api.groups.get(code, "")
+        setup["phase"] = phase
+        if phase in ("ready", "manual"):
+            record.state.pop("provision")
+        record.save(messages[phase])
+        progress(messages[phase])
+
+    with hub.operation():
+        check_owner()
+        code = hub.api.provision_environment(
+            email=record.task.params["email"],
+            name=configuration["name"],
+            group=configuration["group"],
+            password=configuration["email_password"],
+            proxy={
+                "type": configuration["proxy_type"],
+                "host": configuration["proxy_host"],
+                "port": configuration["proxy_port"],
+                "username": configuration["proxy_username"],
+                "password": configuration["proxy_password"],
+            },
+            marker=setup["marker"],
+            team=setup.get("team", ""),
+            code=record.task.environment,
+            pending=setup.get("phase", ""),
+            checkpoint=checkpoint,
+        )
+        if not code or code != record.task.environment or "provision" in record.state:
+            raise ClientError("新环境尚未核对完成，请从原任务继续。")
+        check_owner()
+
+
 def _launch(record, profile, progress, stop, hub):
     if stop():
         return record.save("已暂停，等待继续。", "paused")
     progress("正在核对环境和扩展版本…")
     marker = record.state.get("marker")
     try:
+        if record.task.new_environment or "provision" in record.state:
+            _provision(record, profile, progress, stop, hub)
         with ads_browser.session(hub, record.task.environment, resume_marker=marker) as (bridge, hold):
             if marker != hold.marker:
                 record.state.pop("tab", None)
@@ -139,7 +202,9 @@ def _launch(record, profile, progress, stop, hub):
             result = _run(record, profile, bridge, progress, stop)
     except ClientError as exc:
         if record.key:
-            return record.save(str(exc), "unknown" if record.state.get("pending") else "paused")
+            provisioning = record.state.get("provision", {}).get("phase")
+            uncertain = record.state.get("pending") or provisioning in {"creating", "binding"}
+            return record.save(str(exc), "unknown" if uncertain else "paused")
         raise
     # Keep the exact page available to the operator when waiting or when the
     # result is ambiguous. Only the owner of the launch can close the browser.
@@ -170,6 +235,8 @@ def _supplement(record, new_task):
     """Replace task material explicitly, never retarget or erase the submission ledger."""
     old = record.task
     update = parse_request(asdict(new_task))
+    if old.new_environment or "provision" in record.state or update.new_environment:
+        raise ClientError("请先从原任务完成环境核对。补充资料时使用已创建的环境 ID。")
     if record.state.get("pending") or old.mode == "check":
         raise ClientError("仅查询或提交待核对的任务不能更新资料。")
     if (
@@ -246,6 +313,7 @@ def run_batch(
         ids.add(task.task_id)
         tasks.append(task)
 
+    validate_new_environments(tasks)
     version, _, graph = ads_catalog.definition(root, profile, default["version"], default["digest"])
     batch_id = uuid4().hex
     queue = [
@@ -284,18 +352,18 @@ def run_batch(
     results = []
     with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="ads") as pool:
         while active or (queue and not stop()):
-            busy = set(active.values()) | held
+            busy = {record.task.environment for record in active.values()} | held
             capacity, blocked = monitor.read().capacity(limit) if monitor else (limit, None)
             if not stop():
                 for record in queue.copy():
                     if len(active) + len(held) >= limit or not capacity:
                         break
                     environment = record.task.environment
-                    if environment in busy:
+                    if environment and environment in busy:
                         continue
                     busy.add(environment)
                     queue.remove(record)
-                    active[pool.submit(run, record)] = environment
+                    active[pool.submit(run, record)] = record
                     capacity -= 1
             usage(len(active), len(queue), blocked if queue else None)
             if not active:
@@ -304,15 +372,15 @@ def run_batch(
                 break
             done, _ = wait(active, return_when=FIRST_COMPLETED)
             for future in done:
-                environment = active.pop(future)
+                record = active.pop(future)
                 try:
                     result = future.result()
                 except ClientError as exc:
                     result = {"status": "failed", "message": str(exc)}
                     progress(str(exc))
                 results.append(result)
-                if environment in storage.holds(root):
-                    held.add(environment)
+                if record.task.environment in storage.holds(root):
+                    held.add(record.task.environment)
     for record in queue:
         results.append(record.save("任务仍在排队，可在环境空闲后继续。", "queued"))
     return results
@@ -372,6 +440,8 @@ def open_editor(root: Path, environment: str, *, ready=lambda _: None, stop=lamb
                     task = rows[0]
                 else:
                     task = parse_request(job["task"])
+                if task.new_environment:
+                    raise ClientError("新建环境任务请从客户端发起，编辑器在当前环境调试。")
                 if task.environment != environment:
                     raise ClientError("参数中的环境与当前调试环境不一致。")
                 with _exclusive(root, profile, task.task_id):
