@@ -1,0 +1,159 @@
+{
+  "name": "Google Ads 开户与验证",
+  "description": "选择首次开户、接续开户或仅检查状态。任务资料在运行时提供。",
+  "version": "1.29.12",
+  "extVersion": "1.29.12",
+  "icon": "riGlobalLine",
+  "table": [],
+  "globalData": "{}",
+  "settings": {
+    "publicId": "",
+    "execContext": "background",
+    "onError": "stop-workflow",
+    "restartTimes": 0,
+    "saveLog": false,
+    "reuseLastState": false,
+    "notification": false,
+    "debugMode": false,
+    "executedBlockOnWeb": false,
+    "tabLoadTimeout": 12000
+  },
+  "drawflow": {
+    "nodes": [
+      {
+        "id": "trigger",
+        "type": "BlockBasic",
+        "label": "trigger",
+        "position": {
+          "x": 50,
+          "y": 150
+        },
+        "data": {
+          "description": "手动开始",
+          "type": "manual",
+          "parameters": []
+        }
+      },
+      {
+        "id": "ads-target",
+        "type": "BlockBasic",
+        "label": "ads-target",
+        "position": {
+          "x": 295,
+          "y": 150
+        },
+        "data": {
+          "description": "核对目标与任务模式"
+        }
+      },
+      {
+        "id": "ads-business",
+        "type": "BlockBasic",
+        "label": "ads-business",
+        "position": {
+          "x": 540,
+          "y": 150
+        },
+        "data": {
+          "description": "填写网站与跳过广告系列"
+        }
+      },
+      {
+        "id": "ads-settings",
+        "type": "BlockBasic",
+        "label": "ads-settings",
+        "position": {
+          "x": 785,
+          "y": 150
+        },
+        "data": {
+          "description": "核对国家、时区和货币"
+        }
+      },
+      {
+        "id": "ads-billing",
+        "type": "BlockBasic",
+        "label": "ads-billing",
+        "position": {
+          "x": 1030,
+          "y": 150
+        },
+        "data": {
+          "description": "设置付款资料与账单"
+        }
+      },
+      {
+        "id": "ads-verification",
+        "type": "BlockBasic",
+        "label": "ads-verification",
+        "position": {
+          "x": 1275,
+          "y": 150
+        },
+        "data": {
+          "description": "处理标签与广告客户验证"
+        }
+      },
+      {
+        "id": "ads-review",
+        "type": "BlockBasic",
+        "label": "ads-review",
+        "position": {
+          "x": 1520,
+          "y": 150
+        },
+        "data": {
+          "description": "查询审核结果",
+          "intervalSeconds": 15
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "edge1",
+        "source": "trigger",
+        "sourceHandle": "trigger-output-1",
+        "target": "ads-target",
+        "targetHandle": "ads-target-input-1"
+      },
+      {
+        "id": "edge2",
+        "source": "ads-target",
+        "sourceHandle": "ads-target-output-1",
+        "target": "ads-business",
+        "targetHandle": "ads-business-input-1"
+      },
+      {
+        "id": "edge3",
+        "source": "ads-business",
+        "sourceHandle": "ads-business-output-1",
+        "target": "ads-settings",
+        "targetHandle": "ads-settings-input-1"
+      },
+      {
+        "id": "edge4",
+        "source": "ads-settings",
+        "sourceHandle": "ads-settings-output-1",
+        "target": "ads-billing",
+        "targetHandle": "ads-billing-input-1"
+      },
+      {
+        "id": "edge5",
+        "source": "ads-billing",
+        "sourceHandle": "ads-billing-output-1",
+        "target": "ads-verification",
+        "targetHandle": "ads-verification-input-1"
+      },
+      {
+        "id": "edge6",
+        "source": "ads-verification",
+        "sourceHandle": "ads-verification-output-1",
+        "target": "ads-review",
+        "targetHandle": "ads-review-input-1"
+      }
+    ],
+    "zoom": 0.7,
+    "x": 0,
+    "y": 0
+  }
+}

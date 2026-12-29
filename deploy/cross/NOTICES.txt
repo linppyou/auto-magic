@@ -1,0 +1,15 @@
+Auto Magic for Windows x64
+
+This application uses CPython 3.12.10, distributed under the Python Software
+Foundation license in LICENSE.txt. Third-party Python package notices and
+licenses are in packages/*dist-info/.
+
+Qt 6.12.1, PySide6 and Shiboken6 are used as unmodified, dynamically loaded
+libraries under the GNU Lesser General Public License version 3.
+Copyright The Qt Company Ltd and other contributors.
+License texts are in LGPL-3.0.txt and GPL-3.0.txt.
+The libraries can be replaced with compatible builds inside the packages
+directory. Corresponding upstream source archives and build instructions:
+https://download.qt.io/archive/qt/6.12/6.12.1/
+https://download.qt.io/official_releases/QtForPython/pyside6/
+https://doc.qt.io/qtforpython-6/building_from_source/

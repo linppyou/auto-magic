@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>表单预览 · Auto Magic</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color: #182d43; background: #f2f6f9; font: 15px/1.6 system-ui, sans-serif; }
+  body { margin: 0; }
+  main { width: min(480px, 90vw); margin: 9vh auto; }
+  header, footer { display: flex; align-items: center; justify-content: space-between; }
+  header { margin-bottom: 16px; font-weight: 650; }
+  header span { font-weight: 400; color: #52657b; font-size: 13px; }
+  section { background: white; padding: 30px; border: 1px solid #d5e1e8; border-radius: 14px;
+    box-shadow: 0 10px 35px #1d44630a; }
+  h1 { margin: 0; font-size: 24px; }
+  p { color: #52657b; margin: 5px 0 24px; font-size: 14px; }
+  label { display: block; font-weight: 550; margin: 15px 0; }
+  input { display: block; width: 100%; box-sizing: border-box; padding: 11px 13px; font: inherit;
+    background: #f8fafc; color: inherit; border: 1px solid #c9d4e1; border-radius: 8px; margin-top: 5px; }
+  footer { margin-top: 26px; font-size: 13px; color: #52657b; border-top: 1px solid #e3e9ef; padding-top: 20px; }
+  output { font-size: 14px; padding: 4px 10px; background: #edf1f5; border-radius: 12px; }
+  output[data-ready="true"] { background: #e0f5ed; color: #066b59; }
+</style>
+<main>
+  <header>Auto Magic <span>本机测试表单</span></header>
+  <section id="am-preview">
+    <h1>核对填写结果</h1>
+    <p>仅使用虚构数据。这个页面不会提交或保存内容。</p>
+    <label>测试编号<input id="business_key" autocomplete="off"></label>
+    <label>演示名称<input id="display_name" autocomplete="off"></label>
+    <footer><output>等待填写</output><span>预览结束后可关闭标签页</span></footer>
+  </section>
+</main>
+<script src="form.js"></script>
+<script src="contentScript.bundle.js"></script>
+</html>

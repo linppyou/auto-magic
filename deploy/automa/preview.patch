@@ -1,0 +1,830 @@
+diff --git a/empty-customizations.js b/empty-customizations.js
+new file mode 100644
+index 0000000..cd48677
+--- /dev/null
++++ b/empty-customizations.js
+@@ -0,0 +1,2 @@
++// Local preview has no commercial integrations or custom blocks.
++export default () => ({});
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index a99e279..f2ebb1a 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -4761,7 +4761,7 @@ packages:
+         optional: true
+ 
+   xlsx@https://cdn.sheetjs.com/xlsx-0.19.1/xlsx-0.19.1.tgz:
+-    resolution: {tarball: https://cdn.sheetjs.com/xlsx-0.19.1/xlsx-0.19.1.tgz}
++    resolution: {integrity: sha512-pPh/ybd1bChlhCrtQ9QmRUx2yjQwMbS4tfvV9MSA2Qmm7vRUHQtPDMlLjAvQ2A4v8G92i2RlrNkSOKb1bwY7ww==, tarball: https://cdn.sheetjs.com/xlsx-0.19.1/xlsx-0.19.1.tgz}
+     version: 0.19.1
+     engines: {node: '>=0.8'}
+     hasBin: true
+diff --git a/src/background/BackgroundEventsListeners.js b/src/background/BackgroundEventsListeners.js
+index 0862029..4e2d6d8 100644
+--- a/src/background/BackgroundEventsListeners.js
++++ b/src/background/BackgroundEventsListeners.js
+@@ -135,19 +135,25 @@ class BackgroundEventsListeners {
+   static async onRuntimeInstalled({ reason }) {
+     try {
+       if (reason === 'install') {
++        const example = await fetch(browser.runtime.getURL('preview.automa.json'))
++          .then((response) => response.json());
++        const tab = example.drawflow.nodes.find((node) => node.label === 'new-tab');
++        tab.data.url = browser.runtime.getURL('form.html');
++        example.description = '填写内置表单，仅供本机试跑。';
++        const now = Date.now();
+         await browser.storage.local.set({
+           logs: [],
+           shortcuts: {},
+-          workflows: [],
++          workflows: [{
++            ...example, id: 'auto-magic-example', createdAt: now, updatedAt: now,
++          }],
+           collections: [],
+           workflowState: {},
+-          isFirstTime: true,
++          isFirstTime: false,
+           visitWebTriggers: [],
+         });
+-        await browser.windows.create({
+-          type: 'popup',
+-          state: 'maximized',
+-          url: browser.runtime.getURL('newtab.html#/welcome'),
++        await browser.tabs.create({
++          url: browser.runtime.getURL('auto-magic.html'),
+         });
+ 
+         return;
+diff --git a/src/background/index.js b/src/background/index.js
+--- a/src/background/index.js
++++ b/src/background/index.js
+@@ -14,14 +14,14 @@
+ import { registerWorkflowTrigger } from '../utils/workflowTrigger';
+ import BackgroundEventsListeners from './BackgroundEventsListeners';
+ import BackgroundOffscreen from './BackgroundOffscreen';
++import './desktop';
++import openGoogleAds from './google-ads-background';
+ import BackgroundUtils from './BackgroundUtils';
+ import BackgroundWorkflowUtils from './BackgroundWorkflowUtils';
+ 
+ BackgroundOffscreen.instance.sendMessage('halo');
+ 
+ browser.alarms.onAlarm.addListener(BackgroundEventsListeners.onAlarms);
+-
+-browser.commands.onCommand.addListener(BackgroundEventsListeners.onCommand);
+ 
+ (browser.action || browser.browserAction).onClicked.addListener(
+   BackgroundEventsListeners.onActionClicked
+@@ -32,13 +32,6 @@
+ );
+ browser.runtime.onInstalled.addListener(
+   BackgroundEventsListeners.onRuntimeInstalled
+-);
+-
+-browser.webNavigation.onCompleted.addListener(
+-  BackgroundEventsListeners.onWebNavigationCompleted
+-);
+-browser.webNavigation.onHistoryStateUpdated.addListener(
+-  BackgroundEventsListeners.onHistoryStateUpdated
+ );
+ 
+ const contextMenu = IS_FIREFOX ? browser.menus : browser.contextMenus;
+@@ -141,15 +134,20 @@
+ message.on('workflow:stop', (stateId) =>
+   BackgroundWorkflowUtils.instance.stopExecution(stateId)
+ );
++message.on('gmail-open-ads', openGoogleAds);
++
+ message.on('workflow:execute', async (workflowData, sender) => {
+   if (workflowData.includeTabId) {
+     if (!workflowData.options) workflowData.options = {};
+     workflowData.options.tabId = sender.tab.id;
+   }
+ 
+-  BackgroundWorkflowUtils.instance.executeWorkflow(
++  const allowNavigation = sender.id === browser.runtime.id
++    && sender.url?.split(/[?#]/, 1)[0] === browser.runtime.getURL('newtab.html');
++  return BackgroundWorkflowUtils.instance.executeWorkflow(
+     workflowData,
+-    workflowData?.options || {}
++    workflowData?.options || {},
++    allowNavigation
+   );
+ });
+ message.on(
+diff --git a/src/newtab/App.vue b/src/newtab/App.vue
+index 3f1279c..3891b40 100644
+--- a/src/newtab/App.vue
++++ b/src/newtab/App.vue
+@@ -95,7 +95,6 @@ import { MessageListener } from '@/utils/message';
+ import { getWorkflowPermissions } from '@/utils/workflowData';
+ import automa from '@business';
+ import { useHead } from '@vueuse/head';
+-import { compare } from 'compare-versions';
+ import { reactive, ref, watch } from 'vue';
+ import { useI18n } from 'vue-i18n';
+ import { useRoute, useRouter } from 'vue-router';
+@@ -132,7 +131,6 @@ const permissionState = reactive({
+ });
+ 
+ const currentVersion = browser.runtime.getManifest().version;
+-const prevVersion = localStorage.getItem('ext-version') || '0.0.0';
+ 
+ async function fetchUserData() {
+   try {
+@@ -347,9 +345,6 @@ watch(
+       return;
+     }
+ 
+-    const { isFirstTime } = await browser.storage.local.get('isFirstTime');
+-    isUpdated.value = !isFirstTime && compare(currentVersion, prevVersion, '>');
+-
+     await Promise.allSettled([
+       folderStore.load(),
+       store.loadSettings(),
+@@ -363,18 +358,12 @@ watch(
+     await setI18nLanguage(store.settings.locale);
+ 
+     await dataMigration();
+-    await userStore.loadUser({ useCache: false, ttl: 2 });
++    userStore.retrieved = true;
+ 
+     await automa('app');
+ 
+     retrieved.value = true;
+ 
+-    await Promise.allSettled([
+-      sharedWorkflowStore.fetchWorkflows(),
+-      fetchUserData(),
+-      syncHostedWorkflows(),
+-    ]);
+-
+     const { isRecording } = await browser.storage.local.get('isRecording');
+     if (isRecording) {
+       router.push('/recording');
+diff --git a/src/service/browser-api/browser-api-map.js b/src/service/browser-api/browser-api-map.js
+index 0c59e42..3ecfd0b 100644
+--- a/src/service/browser-api/browser-api-map.js
++++ b/src/service/browser-api/browser-api-map.js
+@@ -46,19 +46,9 @@ export const browserAPIMap = [
+     path: 'storage.onChanged',
+     api: () => Browser.storage.onChanged,
+   },
+-  { api: () => Browser.storage.local.get, path: 'storage.local.get' },
+-  { api: () => Browser.storage.local.set, path: 'storage.local.set' },
+-  { api: () => Browser.storage.local.remove, path: 'storage.local.remove' },
+-  { api: () => Browser.proxy.settings.clear, path: 'proxy.settings.clear' },
+-  { api: () => Browser.proxy.settings.set, path: 'proxy.settings.set' },
+-  {
+-    isEvent: true,
+-    path: 'debugger.onEvent',
+-    api: () => chrome.debugger.onEvent,
+-  },
+-  { path: 'debugger.detach', api: () => chrome.debugger.detach },
+-  { path: 'debugger.attach', api: () => chrome.debugger.attach },
+-  { path: 'debugger.sendCommand', api: () => chrome.debugger.sendCommand },
++  { api: () => Browser.storage.local.get.bind(Browser.storage.local), path: 'storage.local.get' },
++  { api: () => Browser.storage.local.set.bind(Browser.storage.local), path: 'storage.local.set' },
++  { api: () => Browser.storage.local.remove.bind(Browser.storage.local), path: 'storage.local.remove' },
+   { path: 'permissions.contains', api: () => Browser.permissions.contains },
+   { path: 'permissions.request', api: () => Browser.permissions.request },
+   { path: 'cookies.get', api: () => Browser.cookies?.get },
+diff --git a/src/stores/main.js b/src/stores/main.js
+index 3058b5f..33ac85c 100644
+--- a/src/stores/main.js
++++ b/src/stores/main.js
+@@ -16,7 +16,7 @@ export const useStore = defineStore('main', {
+       nodes: [],
+     },
+     settings: {
+-      locale: 'en',
++      locale: 'zh',
+       deleteLogAfter: 30,
+       logsLimit: 1000,
+       editor: {
+diff --git a/src/utils/getPassKey.js b/src/utils/getPassKey.js
+new file mode 100644
+index 0000000..4817cde
+--- /dev/null
++++ b/src/utils/getPassKey.js
+@@ -0,0 +1,4 @@
++// The local preview has no key provider and does not support credentials or protected flows.
++export default function unavailable() {
++  throw new Error('Protected workflows and credentials are disabled in Auto Magic preview.');
++}
+diff --git a/src/workflowEngine/WorkflowEngine.js b/src/workflowEngine/WorkflowEngine.js
+index 895f413..5e50804 100644
+--- a/src/workflowEngine/WorkflowEngine.js
++++ b/src/workflowEngine/WorkflowEngine.js
+@@ -1,6 +1,5 @@
+ import dbStorage from '@/db/storage';
+ import BrowserAPIService from '@/service/browser-api/BrowserAPIService';
+-import { fetchApi } from '@/utils/api';
+ import { getBlocks } from '@/utils/getSharedData';
+ import { clearCache, isObject, parseJSON, sleep } from '@/utils/helper';
+ import cloneDeep from 'lodash.clonedeep';
+@@ -127,8 +126,6 @@ class WorkflowEngine {
+         return;
+       }
+ 
+-      console.log('before execute', this.state, '\n', this.workflow);
+-
+       const { nodes, edges } = this.workflow.drawflow;
+       if (!nodes || nodes.length === 0) {
+         console.error(`${this.workflow.name} doesn't have blocks`);
+@@ -295,16 +292,6 @@ class WorkflowEngine {
+       this.states.on('stop', this.onWorkflowStopped);
+       this.states.on('resume', this.onResumeExecution);
+ 
+-      const credentials = await dbStorage.credentials.toArray();
+-      credentials.forEach(({ name, value }) => {
+-        this.referenceData.secrets[name] = value;
+-      });
+-
+-      const variables = await dbStorage.variables.toArray();
+-      variables.forEach(({ name, value }) => {
+-        this.referenceData.variables[`$$${name}`] = value;
+-      });
+-
+       this.addRefDataSnapshot('variables');
+ 
+       await this.states.add(this.id, {
+@@ -472,38 +459,6 @@ class WorkflowEngine {
+       this.states.off('stop', this.onWorkflowStopped);
+       await this.states.delete(this.id);
+ 
+-      if (!this.workflow.settings?.debugMode) {
+-        const { user } = (await BrowserAPIService.storage.local.get(
+-          'user'
+-        )) || { user: null };
+-
+-        const logDto = {
+-          workflowId: this.workflow.id,
+-          workflowName: this.workflow.name,
+-          nodesCount: this.workflow.drawflow.nodes.length,
+-          status,
+-          message: message || '',
+-          startedAt: new Date(this.startedTimestamp).toISOString(),
+-          endedAt: new Date(endedTimestamp).toISOString(),
+-          userId: user?.id,
+-        };
+-
+-        try {
+-          const response = await fetchApi('/workflows/logs/report', {
+-            method: 'POST',
+-            headers: { 'Content-Type': 'application/json' },
+-            body: JSON.stringify(logDto),
+-            auth: true,
+-          });
+-
+-          if (!response.ok) {
+-            throw new Error(`API request failed: ${response.status}`);
+-          }
+-        } catch (err) {
+-          console.error('Failed to report workflow execution:', err);
+-        }
+-      }
+-
+       this.dispatchEvent('destroyed', {
+         status,
+         message,
+@@ -557,7 +512,7 @@ class WorkflowEngine {
+         }
+       );
+ 
+-      if (!this.workflow?.isTesting) {
++      if (this.saveLog && !this.workflow?.isTesting) {
+         const { name, id, teamId } = this.workflow;
+ 
+         await this.logger.add({
+diff --git a/src/workflowEngine/WorkflowManager.js b/src/workflowEngine/WorkflowManager.js
+--- a/src/workflowEngine/WorkflowManager.js
++++ b/src/workflowEngine/WorkflowManager.js
+@@ -1,6 +1,4 @@
+-import dayjs from '@/lib/dayjs';
+ import BrowserAPIService from '@/service/browser-api/BrowserAPIService';
+-import { fetchApi } from '@/utils/api';
+ import convertWorkflowData from '@/utils/convertWorkflowData';
+ import getBlockMessage from '@/utils/getBlockMessage';
+ import blocksHandler from './blocksHandler';
+@@ -8,6 +6,8 @@
+ import WorkflowEvent from './workflowEvent';
+ import WorkflowLogger from './WorkflowLogger';
+ import WorkflowState from './WorkflowState';
++import checkPreview, { checkEditorWorkflow, PreviewError } from './preview-policy';
++import { normalizeWebsiteUrl } from './ads-onboarding';
+ 
+ const workflowStateStorage = {
+   get() {
+@@ -47,7 +47,7 @@
+     this.#state = new WorkflowState({ storage: workflowStateStorage });
+   }
+ 
+-  execute(workflowData, options) {
++  execute(workflowData, options, { allowNavigation = false } = {}) {
+     if (workflowData.testingMode) {
+       for (const value of this.#state.states.values()) {
+         if (value.workflowId === workflowData.id) return null;
+@@ -55,6 +55,13 @@
+     }
+ 
+     const convertedWorkflow = convertWorkflowData(workflowData);
++    if (allowNavigation) checkEditorWorkflow(convertedWorkflow);
++    else checkPreview(convertedWorkflow);
++    if (convertedWorkflow.drawflow.nodes.some(node => node.label === 'ads-business-onboarding')) {
++      const website = normalizeWebsiteUrl(options?.data?.variables?.website_url);
++      if (!website) throw new PreviewError('ads-website-required');
++      options = { data: { variables: { website_url: website } } };
++    }
+     const engine = new WorkflowEngine(convertedWorkflow, {
+       options,
+       states: this.#state,
+@@ -119,30 +126,6 @@
+       }
+     });
+ 
+-    BrowserAPIService.storage.local
+-      .get('checkStatus')
+-      .then((res) => {
+-        const { checkStatus } = res || { checkStatus: null };
+-        const isSameDay = checkStatus
+-          ? dayjs().isSame(checkStatus, 'day')
+-          : false;
+-        if (!isSameDay || !checkStatus) {
+-          fetchApi('/status')
+-            .then((response) => response.json())
+-            .then(() => {
+-              BrowserAPIService.storage.local.set({
+-                checkStatus: new Date().toString(),
+-              });
+-            })
+-            .catch((error) => {
+-              console.error('Failed to check status:', error);
+-            });
+-        }
+-      })
+-      .catch((error) => {
+-        console.error('Failed to get checkStatus:', error);
+-      });
+-
+     return engine;
+   }
+ 
+diff --git a/src/workflowEngine/WorkflowWorker.js b/src/workflowEngine/WorkflowWorker.js
+index 87f911a..f2b012f 100644
+--- a/src/workflowEngine/WorkflowWorker.js
++++ b/src/workflowEngine/WorkflowWorker.js
+@@ -517,6 +517,16 @@ class WorkflowWorker {
+         frameSelector: this.frameSelector,
+         ...payload,
+       };
++      // Extension pages cannot receive tabs.sendMessage. Keep the same tab binding.
++      if (this.activeTab.url === chrome.runtime.getURL('form.html')) {
++        const reply = await chrome.runtime.sendMessage({
++          name: 'auto-magic--forms',
++          data: messagePayload,
++        });
++        if (!reply?.ok) throw new Error('Preview form unavailable');
++        return null;
++      }
++
+       const data = await BrowserAPIService.tabs.sendMessage(
+         this.activeTab.id,
+         messagePayload,
+diff --git a/src/workflowEngine/blocksHandler/handlerNewTab.js b/src/workflowEngine/blocksHandler/handlerNewTab.js
+index b811d92..dc12654 100644
+--- a/src/workflowEngine/blocksHandler/handlerNewTab.js
++++ b/src/workflowEngine/blocksHandler/handlerNewTab.js
+@@ -52,11 +52,14 @@ async function newTab({ id, data }) {
+   let tab = null;
+   const isChrome = BROWSER_TYPE === 'chrome';
+ 
+-  if (data.updatePrevTab && this.activeTab.id) {
+-    tab = await BrowserAPIService.tabs.update(this.activeTab.id, {
+-      url: data.url,
+-      active: data.active,
++  if (data.url === 'https://forms.example.test/auto-magic/preview') {
++    // Give the local test harness a tab to attach to before the fixture request.
++    const empty = await BrowserAPIService.tabs.create({
++      url: 'about:blank',
++      active: true,
++      windowId: this.windowId,
+     });
++    tab = await BrowserAPIService.tabs.update(empty.id, { url: data.url });
+   } else {
+     tab = await BrowserAPIService.tabs.create({
+       url: data.url,
+@@ -85,6 +85,7 @@
+       await BrowserAPIService.tabs.setZoom(tab.id, data.tabZoom);
+     }
+ 
++    this.engine.previewTabId = tab.id;
+     this.activeTab.id = tab.id;
+     this.windowId = tab.windowId;
+   }
+diff --git a/utils/build-local.js b/utils/build-local.js
+new file mode 100644
+index 0000000..fe6521f
+--- /dev/null
++++ b/utils/build-local.js
+@@ -0,0 +1,12 @@
++process.env.BABEL_ENV = process.env.NODE_ENV = 'production';
++process.env.npm_package_version = require('../package.json').version;
++process.env.BROWSER = 'chrome';
++const config = require('../webpack.config');
++delete config.chromeExtensionBoilerplate;
++require('webpack')(config, (error, stats) => {
++  if (error) throw error;
++  if (stats.hasErrors()) {
++    console.error(stats.toString({ all:false, errors:true }));
++    process.exitCode = 1;
++  }
++});
+diff --git a/webpack.config.js b/webpack.config.js
+--- a/webpack.config.js
++++ b/webpack.config.js
+@@ -14,7 +14,6 @@
+ const alias = {
+   '@': path.resolve(__dirname, 'src/'),
+   secrets: path.join(__dirname, 'secrets.blank.js'),
+-  '@business': path.resolve(__dirname, 'business/dev'),
+ };
+ 
+ // load the secrets
+@@ -46,7 +45,13 @@
+     popup: path.join(__dirname, 'src', 'popup', 'index.js'),
+     params: path.join(__dirname, 'src', 'params', 'index.js'),
+     background: path.join(__dirname, 'src', 'background', 'index.js'),
+-    contentScript: path.join(__dirname, 'src', 'content', 'index.js'),
++    contentScript: path.join(__dirname, 'src', 'content', 'preview.js'),
++    gmailLanguage: path.join(__dirname, 'src', 'content', 'gmail-language-page.js'),
++    googleAdsMenu: path.join(__dirname, 'src', 'content', 'google-ads-menu.js'),
++    adsLanguage: path.join(__dirname, 'src', 'content', 'ads-language-page.js'),
++    adsCampaign: path.join(__dirname, 'src', 'content', 'ads-campaign-page.js'),
++    adsSignup: path.join(__dirname, 'src', 'content', 'ads-signup-page.js'),
++    adsOnboarding: path.join(__dirname, 'src', 'content', 'ads-onboarding-page.js'),
+     offscreen: path.join(__dirname, 'src', 'offscreen', 'index.js'),
+     recordWorkflow: path.join(
+       __dirname,
+@@ -147,7 +152,10 @@
+     new webpack.DefinePlugin({
+       BROWSER_TYPE: JSON.stringify(env.BROWSER),
+     }),
+-    new webpack.ProgressPlugin(),
++    new webpack.NormalModuleReplacementPlugin(
++      /^@business(?:\/|$)/,
++      path.resolve(__dirname, 'empty-customizations.js')
++    ),
+     // clean the build folder
+     new CleanWebpackPlugin({
+       verbose: false,
+diff --git a/src/offscreen/message-listener.js b/src/offscreen/message-listener.js
+--- a/src/offscreen/message-listener.js
++++ b/src/offscreen/message-listener.js
+@@ -2,12 +2,53 @@
+ import { MessageListener } from '@/utils/message';
+ import WorkflowManager from '@/workflowEngine/WorkflowManager';
+ import Browser from 'webextension-polyfill';
++import runPreview from './run-preview';
++import { PreviewError } from '@/workflowEngine/preview-policy';
+ 
+ const messageListener = new MessageListener('offscreen');
+ Browser.runtime.onMessage.addListener(messageListener.listener);
++messageListener.on('auto-magic-run', runPreview);
+ 
+-messageListener.on('workflow:execute', ({ workflow, options }) => {
+-  WorkflowManager.instance.execute(workflow, options);
++let gmailRunning = false;
++
++function gmailCompletion(engine) {
++  const { nodes } = engine.workflow.drawflow;
++  const opensAds = nodes.some(node => node.label === 'gmail-open-ads');
++  const checksAdsLanguage = nodes.some(node => node.label === 'ads-language');
++  const opensCampaign = nodes.some(node => node.label === 'ads-open-campaign');
++  let timeout = opensAds ? 110000 : 70000;
++  if (checksAdsLanguage) timeout = opensCampaign ? 220000 : 180000;
++  const preparesAccount = nodes.some(node => node.label === 'ads-business-onboarding');
++  if (preparesAccount) timeout = 280000;
++  gmailRunning = true;
++  return new Promise(resolve => {
++    const timer = setTimeout(() => {
++      resolve({ ok: false, code: preparesAccount ? 'ads-onboarding-unconfirmed' : 'gmail-unavailable' });
++      engine.stop();
++    }, timeout);
++    engine.on('destroyed', ({ status }) => {
++      clearTimeout(timer);
++      gmailRunning = false;
++      const code = engine.gmailResult ?? 'gmail-unavailable';
++      resolve(status === 'success' ? { ok: true, code } : { ok: false, code });
++    });
++  });
++}
++
++messageListener.on('workflow:execute', ({ workflow, options, allowNavigation }, sender) => {
++  const fromBackground = sender.id === chrome.runtime.id
++    && sender.url === chrome.runtime.getURL('background.bundle.js');
++  const gmail = workflow?.drawflow?.nodes?.some(node => node.label === 'gmail-language');
++  if (gmail && gmailRunning) return { ok: false, code: 'already-running' };
++  try {
++    const engine = WorkflowManager.instance.execute(workflow, options, {
++      allowNavigation: fromBackground && allowNavigation === true,
++    });
++    if (!engine) return { ok: false, code: 'already-running' };
++    return gmail ? gmailCompletion(engine) : { ok: true };
++  } catch (error) {
++    return { ok: false, code: error instanceof PreviewError ? error.code : 'start-failed' };
++  }
+ });
+ 
+ messageListener.on('workflow:stop', (stateId) => {
+diff --git a/src/background/BackgroundWorkflowUtils.js b/src/background/BackgroundWorkflowUtils.js
+--- a/src/background/BackgroundWorkflowUtils.js
++++ b/src/background/BackgroundWorkflowUtils.js
+@@ -121,7 +121,7 @@
+     });
+   }
+ 
+-  async executeWorkflow(workflowData, options) {
++  async executeWorkflow(workflowData, options, allowNavigation = false) {
+     if (workflowData.isDisabled) return;
+ 
+     if (IS_FIREFOX) {
+@@ -130,9 +130,10 @@
+       return;
+     }
+ 
+-    await BackgroundOffscreen.instance.sendMessage('workflow:execute', {
++    return BackgroundOffscreen.instance.sendMessage('workflow:execute', {
+       workflow: workflowData,
+       options,
++      allowNavigation,
+     });
+   }
+ }
+diff --git a/src/service/renderer/RendererWorkflowService.js b/src/service/renderer/RendererWorkflowService.js
+--- a/src/service/renderer/RendererWorkflowService.js
++++ b/src/service/renderer/RendererWorkflowService.js
+@@ -1,22 +1,102 @@
+ import { MessageListener } from '@/utils/message';
++import { useDialog } from '@/composable/dialog';
++import { normalizeWebsiteUrl } from '@/workflowEngine/ads-onboarding';
++import { runAdsDraft } from './ads-editor';
+ import { toRaw } from 'vue';
++import { useToast } from 'vue-toastification';
++
++const START_ERRORS = {
++  unsupported: '本机版支持手动开页、Gmail 显示语言和预置表单流程。',
++  connection: '请将「触发器」的输出端连到「新建标签页」的输入端。',
++  url: '请在「新建标签页」填写完整的 http:// 或 https:// 地址，也可以用 about:blank。',
++  'tab-options': '请关闭「更新上一个标签页」和自定义 User Agent 后重试。',
++  'already-running': '此工作流正在运行。',
++  'gmail-url': 'Gmail 语言节点需要接在打开 https://gmail.com/ 的节点后。',
++  'gmail-tab': '请从手动触发器开始运行，以创建 Gmail 标签页。',
++  'gmail-sign-in': '请在新标签页登录 Gmail 后，从触发器重新运行。',
++  'gmail-settings': '未找到 Gmail 的语言下拉框或保存按钮。',
++  'gmail-account-changed': 'Gmail 账号页面已切换，请核对账号后重试。',
++  'gmail-save-unconfirmed': '尚未确认语言保存结果，请在 Gmail 常规设置中复核。',
++  'gmail-unavailable': 'Gmail 未能及时加载，请核对连接和登录状态。',
++  'gmail-stopped': 'Gmail 工作流已停止。',
++  'gmail-ads-menu': '未能打开 Gmail 的 Google apps 菜单。',
++  'gmail-ads-tile': 'Google apps 菜单没有显示可点击的 Google Ads 磁贴。',
++  'gmail-ads-unconfirmed': '已点击 Google Ads，尚未确认新标签页。',
++  'ads-tab-missing': '请先通过 Gmail 工作流节点打开 Google Ads。',
++  'ads-workspace': '未识别到已登录的 Ads 工作区，请核对 Ads 账号是否可用。',
++  'ads-account-changed': 'Ads 账号页面已切换，请核对账号后重试。',
++  'ads-language-settings': '未找到 Ads 偏好设置里的显示语言控件。',
++  'ads-english-option': 'Ads 未显示可确认的 English (US) 选项。',
++  'ads-number-format-changed': 'Ads 切换语言会连带更改数字格式，已取消保存。',
++  'ads-language-unconfirmed': '尚未确认 Ads 显示语言的保存结果，请在偏好设置中复核。',
++  'ads-campaign-create-menu': '未在当前 Ads 工作区找到可用的 Create 按钮。',
++  'ads-campaign-menu-item': 'Create 菜单没有显示可用的 Campaign 选项。',
++  'ads-campaign-unconfirmed': '尚未确认已进入新建广告系列第一屏。',
++  'ads-website-required': '请在任务参数中填写有效的网站地址。',
++  'ads-onboarding-other-wizard': '已填入网站并点 Next。当前账号进入 Choose your objective，未显示截图中的开户向导。',
++  'ads-onboarding-sales': '无法确认 Ads 已选 Sales 并进入下一步。请检查当前页面。',
++  'ads-onboarding-unconfirmed': '未能确认 Ads 开户向导的页面或步骤。',
++  'ads-onboarding-business': '无法核对网站字段或 Next 状态。',
++  'ads-onboarding-review': '无法核对业务信息、产品标签或网页建议已全部清理。',
++  'ads-onboarding-link': '未找到 Link accounts 页的 Skip 按钮。',
++  'ads-onboarding-goal': '未找到 Set up an account only。',
++  'ads-onboarding-confirm': '请核对确认页上的账单国家、时区和货币。',
++};
++const COMPLETED = {
++  'gmail-already-english': 'Gmail 已经是 English，保持原设置。',
++  'gmail-updated': 'Gmail 已切换为 English (US)，并已复核保存结果。',
++  'gmail-ads-opened': '已从 Gmail 的 Google apps 打开 Google Ads。',
++  'ads-already-english': 'Google Ads 已经是 English，跳过保存。',
++  'ads-language-updated': 'Google Ads 已切换为 English (US)，重新读取偏好设置确认成功。',
++  'ads-campaign-first-screen': '已打开新建广告系列，停在「Tell us about your business」。',
++  'ads-onboarding-ready': '已准备账号设置，停在 Confirm your account settings。',
++  'ads-onboarding-campaign-type': '已选中 Sales 并点击 Continue，停在 Select a campaign type。',
++};
++const START_FAILED = '工作流未能启动。请重新打开扩展后重试。';
+ 
+ class RendererWorkflowService {
+-  static executeWorkflow(workflowData, options) {
+-    /**
+-     * Convert Vue-created proxy into plain object.
+-     * It will throw error if there a proxy inside the object.
+-     */
+-    const clonedWorkflowData = {};
+-    Object.keys(workflowData).forEach((key) => {
+-      clonedWorkflowData[key] = toRaw(workflowData[key]);
+-    });
+-
+-    return MessageListener.sendMessage(
+-      'workflow:execute',
+-      { ...workflowData, options },
+-      'background'
+-    );
++  static async executeWorkflow(workflowData, options) {
++    try {
++      const workflow = Object.fromEntries(
++        Object.entries(workflowData).map(([key, value]) => [key, toRaw(value)])
++      );
++      if (workflow.drawflow?.nodes?.some(node => node.label === 'ads-target')) {
++        return await runAdsDraft(workflow);
++      }
++      const preparesAccount = workflow.drawflow?.nodes?.some(node => node.label === 'ads-business-onboarding');
++      if (preparesAccount && !options?.data?.variables?.website_url) {
++        useDialog().prompt({
++          title: '任务参数',
++          label: '网站地址',
++          placeholder: 'https://example.com/',
++          okText: '运行',
++          onConfirm(input) {
++            const website = normalizeWebsiteUrl(input);
++            if (!website) {
++              useToast().error('请填写有效的网站地址，例如 https://example.com/。');
++              return false;
++            }
++            void RendererWorkflowService.executeWorkflow(workflow, {
++              data: { variables: { website_url: website } },
++            });
++            return true;
++          },
++        });
++        return;
++      }
++      const response = await MessageListener.sendMessage(
++        'workflow:execute',
++        { ...workflow, options },
++        'background'
++      );
++      const toast = useToast();
++      if (response?.ok !== true) toast.error(START_ERRORS[response?.code] ?? START_FAILED);
++      else if (COMPLETED[response.code]) toast.success(COMPLETED[response.code]);
++      return response;
++    } catch {
++      useToast().error(START_FAILED);
++      return { ok: false };
++    }
+   }
+ 
+   static stopWorkflowExecution(executionId) {
+diff --git a/src/components/newtab/workflow/editor/EditorLocalActions.vue b/src/components/newtab/workflow/editor/EditorLocalActions.vue
+--- a/src/components/newtab/workflow/editor/EditorLocalActions.vue
++++ b/src/components/newtab/workflow/editor/EditorLocalActions.vue
+@@ -146,6 +146,7 @@
+           })`
+         "
+         class="hoverable rounded-lg p-2"
++        :aria-label="t('common.execute')"
+         @click="executeCurrWorkflow"
+       >
+         <v-remixicon name="riPlayLine" />
+@@ -496,19 +497,23 @@
+     await registerWorkflowTrigger(props.workflow.id, triggerBlock);
+ 
+     emit('change', { drawflow: flow });
++    return true;
+   } catch (error) {
+     console.error(error);
++    toast.error('保存工作流失败。');
++    return false;
+   }
+ }
+ async function executeCurrWorkflow() {
+-  if (mainStore.settings.editor.saveWhenExecute && props.isDataChanged) {
+-    saveWorkflow();
+-  }
+-
+-  RendererWorkflowService.executeWorkflow({
+-    ...props.workflow,
+-    isTesting: props.isDataChanged,
+-  });
++  if (props.isDataChanged) {
++    if (!mainStore.settings.editor.saveWhenExecute) {
++      toast.warning('请先保存工作流再执行。');
++      return;
++    }
++    if (!await saveWorkflow()) return;
++  }
++
++  await RendererWorkflowService.executeWorkflow({ ...props.workflow });
+ }
+ async function setAsHostWorkflow(isHost) {
+   if (!userStore.user) {
+diff --git a/src/components/newtab/workflows/WorkflowsLocalCard.vue b/src/components/newtab/workflows/WorkflowsLocalCard.vue
+--- a/src/components/newtab/workflows/WorkflowsLocalCard.vue
++++ b/src/components/newtab/workflows/WorkflowsLocalCard.vue
+@@ -25,6 +25,7 @@
+         <button
+           v-if="!workflow.isDisabled"
+           class="invisible group-hover:visible"
++          :aria-label="t('common.execute')"
+           @click="$emit('execute')"
+         >
+           <v-remixicon name="riPlayLine" />
+diff --git a/src/utils/getSharedData.js b/src/utils/getSharedData.js
+--- a/src/utils/getSharedData.js
++++ b/src/utils/getSharedData.js
+@@ -2,5 +2,87 @@
+ import { tasks } from './shared';
+ 
+ export function getBlocks() {
+-  return { ...tasks, ...customBlocks() };
++  const signupBlocks = {
++    'ads-target': '核对目标与任务模式',
++    'ads-business': '填写网站与跳过广告系列',
++    'ads-settings': '核对国家、时区和货币',
++    'ads-billing': '设置付款资料与账单',
++    'ads-verification': '处理标签与广告客户验证',
++    'ads-review': '查询审核结果',
++  };
++  const visualSteps = Object.entries(signupBlocks).map(([label, name]) => [label, {
++    name, description: name, icon: 'riGlobalLine', component: 'BlockBasic',
++    category: 'browser', disableEdit: true, inputs: 1, outputs: 1, allowedInputs: true,
++    maxConnection: 1, data: { description: name },
++  }]);
++  return {
++    ...tasks,
++    ...Object.fromEntries(visualSteps),
++    ...customBlocks(),
++    'gmail-language': {
++      name: '检查 Gmail 语言并切换为 English',
++      description: '在本次新建的 Gmail 标签页中检查并按需保存显示语言',
++      icon: 'riGlobalLine',
++      component: 'BlockBasic',
++      category: 'browser',
++      disableEdit: true,
++      inputs: 1,
++      outputs: 1,
++      allowedInputs: true,
++      maxConnection: 1,
++      data: { description: '已有英语时跳过保存' },
++    },
++    'gmail-open-ads': {
++      name: '从 Google apps 打开 Google Ads',
++      description: '点击 Gmail 九宫格，再点击 Google Ads 磁贴',
++      icon: 'riExternalLinkLine',
++      component: 'BlockBasic',
++      category: 'browser',
++      disableEdit: true,
++      inputs: 1,
++      outputs: 1,
++      allowedInputs: true,
++      maxConnection: 1,
++      data: { description: '九宫格 → Google Ads' },
++    },
++    'ads-language': {
++      name: '检查 Google Ads 显示语言',
++      description: '在本次打开的 Google Ads 标签页检查并按需保存 English',
++      icon: 'riGlobalLine',
++      component: 'BlockBasic',
++      category: 'browser',
++      disableEdit: true,
++      inputs: 1,
++      outputs: 1,
++      allowedInputs: true,
++      maxConnection: 1,
++      data: { description: '非英语时切换为 English (US)' },
++    },
++    'ads-open-campaign': {
++      name: '打开 Ads 新建广告系列',
++      description: '点击 Create 和 Campaign，在创建向导第一屏停止',
++      icon: 'riExternalLinkLine',
++      component: 'BlockBasic',
++      category: 'browser',
++      disableEdit: true,
++      inputs: 1,
++      outputs: 1,
++      allowedInputs: true,
++      maxConnection: 1,
++      data: { description: 'Create → Campaign，停在业务信息页' },
++    },
++    'ads-business-onboarding': {
++      name: '填写 Ads 网站并准备账号设置',
++      description: '读取本次任务的网站地址，按向导进入账号设置确认页',
++      icon: 'riGlobalLine',
++      component: 'BlockBasic',
++      category: 'browser',
++      disableEdit: true,
++      inputs: 1,
++      outputs: 1,
++      allowedInputs: true,
++      maxConnection: 1,
++      data: { description: '网站地址来自任务参数，停在确认页' },
++    },
++  };
+ }

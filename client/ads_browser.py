@@ -1,0 +1,170 @@
+"""Keep a live Ads session in an explicitly owned HubStudio browser."""
+
+import json
+import re
+import time
+from collections.abc import Callable
+from contextlib import closing, contextmanager, suppress
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+import psutil
+import websocket
+
+from . import storage
+from .hubstudio import Environments, process_identity
+from .storage import ClientError, Hold
+from .workflows import bundle, transport
+
+BRIDGE_URL = f"chrome-extension://{bundle.EXTENSION_ID}/auto-magic.html"
+_CONNECTION_ERRORS = (OSError, ValueError, KeyError, TypeError, httpx.HTTPError, websocket.WebSocketException)
+
+
+def _browser_endpoint(port: int) -> str:
+    response = httpx.get(f"http://127.0.0.1:{port}/json/version", trust_env=False, timeout=3)
+    response.raise_for_status()
+    url = urlsplit(response.json()["webSocketDebuggerUrl"])
+    if (url.scheme != "ws" or url.netloc != f"127.0.0.1:{port}"
+            or not re.fullmatch(r"/devtools/browser/[a-f0-9-]{36}", url.path) or url.query or url.fragment):
+        raise ValueError("unexpected browser endpoint")
+    return url.geturl()
+
+
+def _recover_port(hold: Hold, extension: Path) -> int:
+    # An environment ID alone never grants control over an already open browser.
+    if not hold.pid or not hold.created or process_identity(hold.pid, hold.marker) != hold.created:
+        raise ClientError("请核对原浏览器实例是否仍在运行。")
+    try:
+        process = psutil.Process(hold.pid)
+        if f"--load-extension={extension}" not in process.cmdline():
+            raise ClientError("原实例加载了其他版本的扩展，请先核对。")
+        endpoints = []
+        for conn in process.net_connections(kind="tcp"):
+            if conn.status != psutil.CONN_LISTEN or conn.laddr.ip != "127.0.0.1":
+                continue
+            try:
+                _browser_endpoint(conn.laddr.port)
+                endpoints.append(conn.laddr.port)
+            except _CONNECTION_ERRORS:
+                continue
+        if len(endpoints) == 1 and process_identity(hold.pid, hold.marker) == hold.created:
+            return endpoints[0]
+    except psutil.Error:
+        pass
+    raise ClientError("无法确认原浏览器的连接，请核对环境后继续。")
+
+
+def _socket(endpoint: str):
+    return websocket.create_connection(
+        endpoint, timeout=5, suppress_origin=True, redirect_limit=0, http_no_proxy=["127.0.0.1"]
+    )
+
+
+class Bridge:
+    """CDP can only dispatch structured calls to a verified, extension-owned document."""
+
+    def __init__(self, port: int, guard: Callable[[], None]):
+        self.guard = guard
+        self.ws = None
+        self.sequence = 0
+        self.target = None
+        self.port = port
+        guard()
+        try:
+            self._connect()
+        except _CONNECTION_ERRORS:
+            self.close()
+            raise ClientError("无法连接开户扩展，请检查加载版本和调试端口。") from None
+
+    def _connect(self):
+        # Wait for the extension worker to register, then open a dedicated control tab.
+        transport._locate(self.port)
+        self.guard()
+        with closing(_socket(_browser_endpoint(self.port))) as browser:
+            browser.send(json.dumps({
+                "id": 1, "method": "Target.createTarget",
+                "params": {"url": BRIDGE_URL, "background": True},
+            }))
+            response = json.loads(browser.recv())
+            self.target = response["result"]["targetId"]
+        if not re.fullmatch(r"[0-9A-Fa-f]{32}", self.target):
+            self.target = None
+            raise ValueError
+        self.ws = _socket(f"ws://127.0.0.1:{self.port}/devtools/page/{self.target}")
+        expected = json.dumps("1.29.12 / Auto Magic " + bundle.VERSION)
+        expression = (
+            f"location.href === {json.dumps(BRIDGE_URL)} && typeof autoMagicAds === 'function'"
+            f" && chrome.runtime.getManifest().version_name === {expected} && globalThis"
+        )
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            self.sequence += 1
+            try:
+                obj = transport._request(self.ws, self.sequence, "Runtime.evaluate", {"expression": expression}, 3)
+                if obj.get("objectId"):
+                    self.object_id = obj["objectId"]
+                    return
+            except (ValueError, KeyError):
+                pass
+            time.sleep(0.1)
+        raise TimeoutError
+
+    def send(self, op: str, **data) -> dict:
+        # Re-check the process immediately before any action, including reads
+        # carrying private fields. Never reissue a command after a lost reply.
+        self.guard()
+        self.sequence += 1
+        try:
+            item = transport._request(self.ws, self.sequence, "Runtime.callFunctionOn", {
+                "objectId": self.object_id,
+                "functionDeclaration": "function (cmd) {return this.autoMagicAds(cmd);}",
+                "arguments": [{"value": {"op": op, **data}}],
+                "awaitPromise": True,
+                "returnByValue": True,
+            }, 34 if op == "start" else 12)
+            result = item["value"]
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+        except _CONNECTION_ERRORS:
+            raise transport.Unconfirmed("插件连接中断，请先核对原任务现场。") from None
+
+    def close(self):
+        if self.ws is not None:
+            self.ws.close(timeout=1)
+        if self.target:
+            with suppress(*_CONNECTION_ERRORS, ClientError):
+                self.guard()
+                httpx.get(f"http://127.0.0.1:{self.port}/json/close/{self.target}", trust_env=False, timeout=2)
+
+
+@contextmanager
+def session(hub: Environments, code: str, *, resume_marker: str | None = None):
+    """Return a verified port and exclusive environment, keeping the session open on pause."""
+    with hub.workflow(code):
+        extension = bundle.prepare(hub.data_dir).resolve()
+        if str(extension).startswith(("\\\\", "//")) or any(c in str(extension) for c in ',"\r\n'):
+            raise ClientError("插件目录无效。")
+        hold = storage.holds(hub.data_dir).get(code)
+        if hold:
+            hub.refresh(reload=True)
+            hold = storage.holds(hub.data_dir).get(code)
+        if hold:
+            if hold.marker != resume_marker or code not in hub.names:
+                raise ClientError("此环境已被占用，请从原任务继续，或先在 HubStudio 核对。")
+            port = _recover_port(hold, extension)
+            hub._ports[hold.marker] = port
+        else:
+            hold, port = hub._open(code, extension=extension)
+        if not hold or not port:
+            raise ClientError("未能确认开户浏览器连接，请在 HubStudio 核对。")
+
+        def guard():
+            hub.check_preview(code, port, expected=hold)
+
+        bridge = Bridge(port, guard)
+        try:
+            yield bridge, hold
+        finally:
+            bridge.close()

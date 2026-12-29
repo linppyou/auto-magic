@@ -1,0 +1,61 @@
+name: auto-magic
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: automagic
+      POSTGRES_USER: automagic
+      POSTGRES_PASSWORD: ${AM_DB_PASSWORD:?Set AM_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [storage]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U automagic -d automagic"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      AM_DATABASE_URL: postgresql+psycopg://automagic@db:5432/automagic
+      PGPASSWORD: ${AM_DB_PASSWORD:?Set AM_DB_PASSWORD}
+      AM_TRUSTED_ROOT: /trust/root.json
+    volumes:
+      - packages:/data
+      - type: bind
+        source: ./data/root.json
+        target: /trust/root.json
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [backend, storage]
+  gateway:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [api]
+    environment:
+      AM_DOMAIN: ${AM_DOMAIN:?Set AM_DOMAIN}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - config:/config
+    networks: [public, backend]
+networks:
+  public: {}
+  backend:
+    internal: true
+  storage:
+    internal: true
+volumes:
+  pgdata: {}
+  packages: {}
+  certificates: {}
+  config: {}

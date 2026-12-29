@@ -1,0 +1,64 @@
+{
+  "name": "Auto Magic · 分组登记预览",
+  "description": "在新标签页填写两个虚构字段，停在预览。请先启动本机测试表单。",
+  "version": "1.29.12",
+  "extVersion": "1.29.12",
+  "icon": "riFileListLine",
+  "table": [],
+  "globalData": "{\"business_key\":\"AM-0001\",\"display_name\":\"演示成员一\",\"group\":\"体验组\"}",
+  "settings": {
+    "publicId": "",
+    "execContext": "background",
+    "onError": "stop-workflow",
+    "restartTimes": 0,
+    "saveLog": false,
+    "reuseLastState": false,
+    "notification": false,
+    "debugMode": false,
+    "executedBlockOnWeb": false,
+    "tabLoadTimeout": 12000
+  },
+  "drawflow": {
+    "nodes": [
+      {
+        "id": "start", "type": "BlockBasic", "label": "trigger",
+        "position": {"x": 50, "y": 150},
+        "data": {"type": "manual", "parameters": [], "description": "手动开始"}
+      },
+      {
+        "id": "preview", "type": "BlockBasic", "label": "new-tab",
+        "position": {"x": 300, "y": 150},
+        "data": {
+          "description": "打开本机测试表单", "active": true, "updatePrevTab": false,
+          "waitTabLoaded": true, "url": "http://127.0.0.1:18763/auto-magic/preview"
+        }
+      },
+      {
+        "id": "key", "type": "BlockBasic", "label": "forms",
+        "position": {"x": 550, "y": 150},
+        "data": {
+          "description": "填写测试编号", "type": "text-field", "findBy": "cssSelector",
+          "selector": "#am-preview #business_key", "value": "{{globalData.business_key}}",
+          "clearValue": true, "multiple": false, "delay": 0, "waitForSelector": true,
+          "waitSelectorTimeout": 4000, "events": []
+        }
+      },
+      {
+        "id": "name", "type": "BlockBasic", "label": "forms",
+        "position": {"x": 800, "y": 150},
+        "data": {
+          "description": "将分组与名称组合", "type": "text-field", "findBy": "cssSelector",
+          "selector": "#am-preview #display_name", "value": "【{{globalData.group}}】{{globalData.display_name}}",
+          "clearValue": true, "multiple": false, "delay": 0, "waitForSelector": true,
+          "waitSelectorTimeout": 4000, "events": []
+        }
+      }
+    ],
+    "edges": [
+      {"id": "e1", "source": "start", "sourceHandle": "start-output-1", "target": "preview", "targetHandle": "preview-input-1"},
+      {"id": "e2", "source": "preview", "sourceHandle": "preview-output-1", "target": "key", "targetHandle": "key-input-1"},
+      {"id": "e3", "source": "key", "sourceHandle": "key-output-1", "target": "name", "targetHandle": "name-input-1"}
+    ],
+    "zoom": 0.9, "x": 0, "y": 0
+  }
+}

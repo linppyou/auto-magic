@@ -1,0 +1,46 @@
+[project]
+name = "auto-magic"
+version = "1.0.7"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "httpx>=0.28,<1", "pydantic>=2.10,<3",
+  "tuf>=6,<8", "securesystemslib[crypto]>=1.2,<2", "cryptography>=44",
+]
+
+[project.optional-dependencies]
+server = [
+  "fastapi>=0.115,<1", "uvicorn>=0.32,<1", "sqlalchemy>=2.0,<3",
+  "python-multipart>=0.0.20", "alembic>=1.14,<2", "psycopg[binary]>=3.2,<4",
+  "argon2-cffi>=23.1",
+]
+client = [
+  "pyside6-essentials>=6.8,<7",
+  "keyring>=25",
+  "psutil>=6",
+  "filelock>=3.17",
+  "websocket-client>=1.8,<2",
+  "openpyxl>=3.1.5,<4",
+  "defusedxml>=0.7.1,<1",
+]
+build = ["pyinstaller>=6.12,<7"]
+
+[dependency-groups]
+automa = [
+    "playwright==1.66.1",
+]
+dev = [
+    "httpx2>=2.18.2",
+    "pytest>=8,<10",
+    "ruff>=0.11",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 105
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

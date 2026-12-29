@@ -1,0 +1,12 @@
+{$AM_DOMAIN} {
+    encode zstd gzip
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy no-referrer
+    }
+    request_body {
+        max_size 1074331648
+    }
+    reverse_proxy api:8000
+}

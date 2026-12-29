@@ -1,0 +1,234 @@
+"""Local contract, state and exactly-once checks for Google Ads tasks."""
+import json
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from openpyxl import load_workbook
+
+from client import ads, ads_catalog, ads_inputs, storage
+from client.ads_flow import Flow, Pause
+from client.ads_state import Checkpoint, find
+from client.storage import ClientError, vault
+from client.workflows.transport import Unconfirmed
+from contracts.ads_catalog import WORKFLOW_ID, graph_digest, normalize_graph
+
+DEFINITION = Path("deploy/automa/extension/ads-onboarding.automa.json")
+TARGET = {"cid": "1234567890", "email": "member@example.test"}
+
+
+def request(mode="resume", actions=(), **extra):
+    task = {
+        "task_id": "local-01", "mode": mode, "environment": "10001",
+        "params": dict(TARGET, **extra), "authorization": {"actions": list(actions)},
+    }
+    if "pay" in actions:
+        task["authorization"].update(amount="2.50", currency="USD")
+    return ads_inputs.parse_request(task)
+
+
+@pytest.fixture
+def device(tmp_path, monkeypatch):
+    storage.initialize(tmp_path)
+    profile = replace(storage.profile(tmp_path), member="tester", token_ref="device-ref",
+                      server_url="https://example.test")
+    storage.save_profile(tmp_path, profile)
+    keys = {}
+
+    def write(origin, data):
+        key = str(uuid4())
+        keys[origin, key] = data
+        return key
+
+    monkeypatch.setattr(vault, "write", write)
+    monkeypatch.setattr(vault, "read", lambda origin, key: keys[origin, key])
+    monkeypatch.setattr(vault, "forget", lambda origin, key: keys.pop((origin, key)))
+    graph = normalize_graph(json.loads(DEFINITION.read_text()))
+    value = {"workflow_id": WORKFLOW_ID, "version": "1.2.3", "digest": graph_digest(graph)}
+    catalog = {"revision": 1, "username": "tester", "role": "member", "items": [value]}
+
+    def get(user, path):
+        assert user == profile
+        return catalog if path == "catalog" else dict(value, graph=graph)
+
+    monkeypatch.setattr(ads_catalog, "_get", get)
+    ads_catalog.sync(tmp_path)
+    return SimpleNamespace(root=tmp_path, profile=profile, keys=keys, graph=graph, catalog=catalog)
+
+
+def test_import_consistency_and_no_template_authorization(tmp_path):
+    path = tmp_path / "ads.xlsx"
+    ads_inputs.write_template(path)
+    book = load_workbook(path)
+    book.active.append(["local-01", "10001", "首次开户", TARGET["email"], "123-456-7890", "test.com"])
+    book.save(path)
+    [from_sheet] = ads_inputs.load_tasks(path)
+    task = request("create", website_url="https://test.com/")
+    assert task == from_sheet
+    assert "test.com" not in repr(task) and task.authorization["actions"] == []
+    book.active.append(["local-01", "10001", "首次开户", TARGET["email"], "123-456-7890", "test.com"])
+    book.save(path)
+    with pytest.raises(ClientError, match="重复"):
+        ads_inputs.load_tasks(path)
+    with pytest.raises(ClientError, match="重复"):
+        ads_inputs.parse_json_tasks('{"environment":"1","environment":"2"}')
+    with pytest.raises(ClientError, match="仅检查"):
+        request("check", actions=["pay"])
+    with pytest.raises(ClientError, match="本机选择"):
+        request(identity={"front": "/a/file.jpg", "document_type": "passport"})
+
+
+def test_version_is_pinned_and_members_cannot_launch_drafts(device):
+    assert ads_catalog.cached(device.root)["items"][0]["version"] == "1.2.3"
+    with pytest.raises(ClientError, match="管理员"):
+        ads._new(device.root, device.profile, request(), device.graph)
+    record = ads._new(device.root, device.profile, request(), None)
+    device.catalog["revision"] = 2
+    device.catalog["items"][0]["version"] = "1.3.0"
+    ads_catalog.sync(device.root)
+    assert ads_catalog.cached(device.root)["items"][0]["version"] == "1.3.0"
+    assert ads._load(device.root, device.profile, record.task.task_id).version == "1.2.3"
+    with pytest.raises(ClientError, match="已存在"):
+        ads._new(device.root, device.profile, request())
+    with storage.writing(device.root) as db:
+        db.execute("UPDATE ads_versions SET graph='{}' WHERE version='1.2.3'")
+    with pytest.raises(ClientError, match="校验"):
+        ads._load(device.root, device.profile, record.task.task_id)
+
+
+def test_temporary_data_sealed_before_pause_and_removed_after_success(device):
+    data = request("create", website_url="example.test", billing={"name": "test-private-name"})
+    record = ads._new(device.root, device.profile, data)
+    record.state["used"] = ["settings"]
+    record.save("已暂停", "paused")
+    assert len(device.keys) == 1
+    with closing(storage._read(device.root)) as db:
+        snapshot = "".join(db.iterdump())
+        assert all(raw not in snapshot for raw in ["test-private-name", "member@example.test", "1234567890"])
+    stored = find(device.root, record.owner, data.task_id)
+    restored = Checkpoint.restore(device.root, stored)
+    assert restored.task == data
+    assert restored.state["used"] == ["settings"]
+    corrupted = dict(stored, sealed=stored["sealed"][:-1] + bytes([stored["sealed"][-1] ^ 1]))
+    with pytest.raises(ClientError, match="校验"):
+        Checkpoint.restore(device.root, corrupted)
+    restored.save("验证完成", "verified")
+    assert not device.keys
+    assert find(device.root, record.owner, data.task_id)["sealed"] is None
+    with pytest.raises(ClientError):
+        ads._load(device.root, device.profile, data.task_id)
+
+
+class Browser:
+    def __init__(self, pages, *, interrupted=False):
+        self.pages = iter(pages)
+        self.actions = []
+        self.opens = []
+        self.interrupted = interrupted
+        self.refreshes = 0
+
+    def send(self, op, **payload):
+        if op == "start":
+            self.opens.append(payload)
+            return {"ok": True, "tab": 3}
+        if op == "refresh":
+            self.refreshes += 1
+            return {"ok": True}
+        if op == "policy":
+            return {"ok": True}
+        assert op == "page"
+        params = payload["request"]
+        if params["action"] == "read":
+            return {"identity": TARGET, "documentId": "doc", "onPolicy": True, **next(self.pages)}
+        assert params["mode"] != "check"
+        self.actions.append(params)
+        if self.interrupted:
+            raise Unconfirmed("response lost")
+        return {"changed": True}
+
+
+def flow(device, record, browser):
+    now = [1000.0]
+    return Flow(record, browser, lambda stage, msg: None, lambda: False,
+                clock=lambda: now[0], sleep=lambda sec: now.__setitem__(0, now[0] + sec))
+
+
+@pytest.mark.parametrize(
+    "page,actions",
+    [
+        ({"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.51", "currency": "USD"}, ["pay"]),
+        ({"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.50", "currency": "EUR"}, ["pay"]),
+        ({"stage": "terms", "required": "terms", "actionId": "terms"}, []),
+        ({"stage": "identity", "required": "submit_identity", "actionId": "unknown"}, ["submit_identity"]),
+        ({"stage": "settings", "identity": dict(TARGET, cid="1111111111")}, ["settings"]),
+        ({"stage": "billing", "required": "submit_billing", "actionId": "billing.submit",
+          "acceptsTerms": True}, ["submit_billing"]),
+    ],
+)
+def test_no_action_without_exact_authorization(device, page, actions):
+    record = ads._new(device.root, device.profile, request(actions=actions))
+    browser = Browser([page])
+    with pytest.raises(Pause):
+        flow(device, record, browser).run()
+    assert not browser.actions
+
+
+def test_payment_intent_survives_disconnect_and_cannot_be_replayed(device):
+    record = ads._new(device.root, device.profile, request(actions=["pay"]))
+    pay = {"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.50", "currency": "USD"}
+    browser = Browser([pay], interrupted=True)
+    with pytest.raises(Unconfirmed):
+        flow(device, record, browser).run()
+    assert len(browser.actions) == 1
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    assert restored.state["pending"] == "pay"
+    browser = Browser([pay] * 100)
+    with pytest.raises(Unconfirmed):
+        flow(device, restored, browser).run()
+    assert not browser.actions
+    browser = Browser([{"stage": "receipt"}, {"stage": "verified", "verification": "verified"}])
+    assert flow(device, restored, browser).run()[0] == "verified"
+    assert not any(action.get("permit") for action in browser.actions)
+
+
+def test_five_minute_deadline_reduces_data_and_allows_only_later_status_read(device):
+    record = ads._new(device.root, device.profile, request(actions=["terms"], identity={"city": "test city"}))
+    pending = {"stage": "reviewing", "verification": "reviewing"}
+    browser = Browser([pending] * 40)
+    status, message = flow(device, record, browser).run()
+    assert status == "reviewing"
+    assert record.state["review_until"] == 1300
+    assert 18 <= browser.refreshes <= 20
+    assert not browser.actions
+    record.state["query_later"] = True
+    record.save(message, status)
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    assert restored.task.params == TARGET
+    assert restored.task.authorization == {"actions": []}
+    browser = Browser([{"stage": "verified"}])
+    assert flow(device, restored, browser).run()[0] == "verified"
+    assert not browser.actions
+
+
+def test_client_public_entry_uses_read_only_and_sanitized_history(device, monkeypatch):
+    browser = Browser([{"stage": "workspace", "account": "existing"},
+                       {"stage": "verification", "verification": "required"}])
+    closed = []
+    hub = SimpleNamespace(close=lambda code, expected: closed.append(code))
+
+    @contextmanager
+    def session(hub, code, resume_marker=None):
+        yield browser, SimpleNamespace(marker="launch")
+
+    monkeypatch.setattr(ads.ads_browser, "session", session)
+    result = ads.execute(device.root, request("check"), hub=hub)
+    assert result["status"] == "completed" and result["verification"] == "required"
+    assert closed == ["10001"] and not browser.actions
+    assert ads.history(device.root)[0]["task_id"] == "local-01"
+    with closing(storage._read(device.root)) as db:
+        raw = "".join(r["body"] for r in db.execute("SELECT body FROM task_events"))
+        assert "ads_target" in raw and "ads_verification" in raw
+        assert all(x not in raw for x in ["10001", "local-01", TARGET["email"], TARGET["cid"]])

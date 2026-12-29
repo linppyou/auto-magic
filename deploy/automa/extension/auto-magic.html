@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Auto Magic · 本机试跑</title>
+<style>
+  :root { font: 14px/1.6 system-ui, sans-serif; color: #172b42; background: #f6f8fb; }
+  body { margin: 0; min-width: 344px; }
+  main { max-width: 350px; margin: auto; padding: 24px; }
+  header, footer { display: flex; align-items: center; justify-content: space-between; }
+  header { font-weight: 650; }
+  small { color: #067461; background: #e0f5ed; border-radius: 20px; padding: 2px 10px; }
+  h1 { font-size: 21px; margin: 24px 0 4px; }
+  p, footer { color: #52657b; margin: 0; font-size: 13px; }
+  label { display: block; margin: 16px 0; font-weight: 600; }
+  input, select, button { display: block; width: 100%; padding: 10px 12px; font: inherit; font-weight: 400;
+    box-sizing: border-box; border: 1px solid #c9d4e1; border-radius: 8px; margin-top: 5px; background: white; color: inherit; }
+  button { cursor: pointer; font-weight: 600; color: white; background: #116b5f; border-color: #116b5f; }
+  button:hover { background: #085c50; }
+  button:disabled { background: #546d76; cursor: default; }
+  a { color: #056a60; }
+  footer { margin-top: 20px; }
+  #status:not(:empty) { margin-top: 10px; }
+</style>
+<main>
+  <header>Auto Magic <small>仅本机</small></header>
+  <h1>表单试跑</h1>
+  <p id="mode">扩展将在新标签页打开内置表单。填写后停在预览，无需启动本机服务。</p>
+  <form>
+    <label>测试编号<input id="key" value="AM-0001" pattern="AM-[0-9]{4,8}" title="AM- 加 4 至 8 位数字" required></label>
+    <label>演示名称<select id="name"><option>演示成员一</option><option>演示成员二</option></select></label>
+    <button>填写并预览</button>
+    <p id="status" role="status"></p>
+  </form>
+  <footer><span>Automa 1.29.12</span><a href="newtab.html#/workflows" id="editor">工作流编辑器 ↗</a></footer>
+</main>
+<script src="auto-magic.js"></script>
+<script src="ads-bridge.js"></script>
+</html>

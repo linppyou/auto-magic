@@ -1,0 +1,54 @@
+name: auto-magic
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${AM_PG_OWNER_PASSWORD:?missing PG administrator password}
+      AM_DB_PASSWORD: ${AM_DB_PASSWORD:?missing app password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sh:/docker-entrypoint-initdb.d/10-automagic.sh:ro
+    networks: [storage]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d automagic"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    mem_limit: 768m
+    cpus: 2
+  api:
+    build: .
+    image: auto-magic-api:${AM_BUILD:?missing build}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      AM_DATABASE_URL: postgresql+psycopg://automagic@db:5432/automagic
+      PGPASSWORD: ${AM_DB_PASSWORD:?missing app password}
+    volumes:
+      - /opt/auto-magic/data/root.json:/data/root.json:ro
+      - /opt/auto-magic/data/installers:/data/installers:ro
+      - /opt/auto-magic/data/packages:/data/packages
+    ports: ["127.0.0.1:18793:8000"]
+    networks: [backend, storage]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=1200m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1600m
+    cpus: 2
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/', timeout=4)"]
+      interval: 30s
+      start_period: 20s
+      start_interval: 3s
+      timeout: 6s
+      retries: 3
+networks:
+  backend: {}
+  storage:
+    internal: true
+volumes:
+  pgdata: {}
