@@ -57,7 +57,10 @@ def test_catalog_publication_activation_and_pinned_download(system):
     v1 = {"version": "1.0.0", "expected_revision": 0, "graph": export()}
     assert http.get(path).status_code == 401
     assert http.get(path, headers=headers).json() == {
-        "username": "alice", "role": "member", "revision": 0, "items": []
+        "username": "alice",
+        "role": "member",
+        "revision": 0,
+        "items": [],
     }
     login(http, "alice")
     assert http.get(MANAGE).status_code == 403

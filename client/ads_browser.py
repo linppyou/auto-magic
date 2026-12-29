@@ -18,15 +18,27 @@ from .storage import ClientError, Hold
 from .workflows import bundle, transport
 
 BRIDGE_URL = f"chrome-extension://{bundle.EXTENSION_ID}/auto-magic.html"
-_CONNECTION_ERRORS = (OSError, ValueError, KeyError, TypeError, httpx.HTTPError, websocket.WebSocketException)
+_CONNECTION_ERRORS = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    httpx.HTTPError,
+    websocket.WebSocketException,
+)
 
 
 def _browser_endpoint(port: int) -> str:
     response = httpx.get(f"http://127.0.0.1:{port}/json/version", trust_env=False, timeout=3)
     response.raise_for_status()
     url = urlsplit(response.json()["webSocketDebuggerUrl"])
-    if (url.scheme != "ws" or url.netloc != f"127.0.0.1:{port}"
-            or not re.fullmatch(r"/devtools/browser/[a-f0-9-]{36}", url.path) or url.query or url.fragment):
+    if (
+        url.scheme != "ws"
+        or url.netloc != f"127.0.0.1:{port}"
+        or not re.fullmatch(r"/devtools/browser/[a-f0-9-]{36}", url.path)
+        or url.query
+        or url.fragment
+    ):
         raise ValueError("unexpected browser endpoint")
     return url.geturl()
 
@@ -69,6 +81,7 @@ class Bridge:
         self.ws = None
         self.sequence = 0
         self.target = None
+        self.editor = False
         self.port = port
         guard()
         try:
@@ -78,14 +91,18 @@ class Bridge:
             raise ClientError("无法连接开户扩展，请检查加载版本和调试端口。") from None
 
     def _connect(self):
-        # Wait for the extension worker to register, then open a dedicated control tab.
-        transport._locate(self.port)
-        self.guard()
+        # The worker may be asleep after a long review. Creating an extension
+        # page wakes it. We check its URL, runtime revision and entry point below.
         with closing(_socket(_browser_endpoint(self.port))) as browser:
-            browser.send(json.dumps({
-                "id": 1, "method": "Target.createTarget",
-                "params": {"url": BRIDGE_URL, "background": True},
-            }))
+            browser.send(
+                json.dumps(
+                    {
+                        "id": 1,
+                        "method": "Target.createTarget",
+                        "params": {"url": BRIDGE_URL, "background": True},
+                    }
+                )
+            )
             response = json.loads(browser.recv())
             self.target = response["result"]["targetId"]
         if not re.fullmatch(r"[0-9A-Fa-f]{32}", self.target):
@@ -101,7 +118,9 @@ class Bridge:
         while time.monotonic() < deadline:
             self.sequence += 1
             try:
-                obj = transport._request(self.ws, self.sequence, "Runtime.evaluate", {"expression": expression}, 3)
+                obj = transport._request(
+                    self.ws, self.sequence, "Runtime.evaluate", {"expression": expression}, 3
+                )
                 if obj.get("objectId"):
                     self.object_id = obj["objectId"]
                     return
@@ -114,15 +133,23 @@ class Bridge:
         # Re-check the process immediately before any action, including reads
         # carrying private fields. Never reissue a command after a lost reply.
         self.guard()
+        if op == "admin":
+            self.editor = True
         self.sequence += 1
         try:
-            item = transport._request(self.ws, self.sequence, "Runtime.callFunctionOn", {
-                "objectId": self.object_id,
-                "functionDeclaration": "function (cmd) {return this.autoMagicAds(cmd);}",
-                "arguments": [{"value": {"op": op, **data}}],
-                "awaitPromise": True,
-                "returnByValue": True,
-            }, 34 if op == "start" else 12)
+            item = transport._request(
+                self.ws,
+                self.sequence,
+                "Runtime.callFunctionOn",
+                {
+                    "objectId": self.object_id,
+                    "functionDeclaration": "function (cmd) {return this.autoMagicAds(cmd);}",
+                    "arguments": [{"value": {"op": op, **data}}],
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                },
+                {"start": 80, "policy": 50}.get(op, 12),
+            )
             result = item["value"]
             if not isinstance(result, dict):
                 raise ValueError
@@ -131,12 +158,17 @@ class Bridge:
             raise transport.Unconfirmed("插件连接中断，请先核对原任务现场。") from None
 
     def close(self):
+        if self.editor and self.ws is not None:
+            with suppress(ClientError):
+                self.send("end-editor")
         if self.ws is not None:
             self.ws.close(timeout=1)
         if self.target:
             with suppress(*_CONNECTION_ERRORS, ClientError):
                 self.guard()
-                httpx.get(f"http://127.0.0.1:{self.port}/json/close/{self.target}", trust_env=False, timeout=2)
+                httpx.get(
+                    f"http://127.0.0.1:{self.port}/json/close/{self.target}", trust_env=False, timeout=2
+                )
 
 
 @contextmanager

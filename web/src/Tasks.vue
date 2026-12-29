@@ -98,7 +98,7 @@ function clear() {
             </div></td>
             <td data-label="状态">
               <div><span class="pill" :class="state(item).style">{{ state(item).text }}</span>
-                <small v-if="item.needs_check" class="FAILED">环境需检查</small>
+                <small v-if="item.needs_check" class="FAILED">{{ item.workflow_id === 'ads-onboarding' ? '请核对原任务' : '环境需检查' }}</small>
               </div>
             </td>
             <td data-label="最近步骤"><div>

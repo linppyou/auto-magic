@@ -38,6 +38,8 @@ ERRORS = {
     "identity-ambiguous": "发现多个候选账号，请指定唯一的邮箱和 CID。",
     "sign-in": "请在原环境完成登录或安全验证后继续。",
     "gmail-entry": "未能确认指定邮箱的 Google 应用菜单或 Ads 入口。",
+    "language-authorization": "需要切换为英文，当前任务尚未授权修改设置。",
+    "language-unconfirmed": "无法核对英文界面设置，请检查原账号。",
     "missing-tab": "工作流标签页已关闭，请检查原环境。",
     "ambiguous-tab": "检测到多个 Ads 标签页，请核对本次任务。",
     "payment-frame": "付款控件位于独立框架，请在原页面完成操作后继续核对。",
@@ -57,9 +59,10 @@ ACTIONS_BY_ID = {
     "billing.profile": "submit_billing",
     "billing.submit": "submit_billing",
     "pay": "pay",
-    **{"identity." + part: "submit_identity" for part in (
-        "front", "back", "document", "eu", "organization", "payer", "address", "ssn"
-    )},
+    **{
+        "identity." + part: "submit_identity"
+        for part in ("front", "back", "document", "eu", "organization", "payer", "address", "ssn")
+    },
 }
 READBACKS = {
     "settings": {"billing", "payment", "terms", "created"},
@@ -80,8 +83,14 @@ class Pause(ClientError):
 
 class Flow:
     def __init__(
-        self, record: Checkpoint, bridge, progress: Callable, stop: Callable[[], bool],
-        *, clock=time.time, sleep=time.sleep,
+        self,
+        record: Checkpoint,
+        bridge,
+        progress: Callable,
+        stop: Callable[[], bool],
+        *,
+        clock=time.time,
+        sleep=time.sleep,
     ):
         self.record = record
         self.state = record.state
@@ -93,10 +102,12 @@ class Flow:
         self.nodes = {n["label"]: n for n in record.graph["nodes"]}
         self.interval = self.nodes["ads-review"]["data"]["intervalSeconds"]
         self.visited_policy = False
+        self.selected_account = False
         self.review_only = bool(self.state.get("review_until"))
+        self.resume_check = bool(self.mode == "check" and self.state.get("tab"))
+        self.refreshing_document = None
         self.bound = False
         self.last_stage = ""
-        self.last_message = ""
 
     @property
     def mode(self):
@@ -116,9 +127,9 @@ class Flow:
         node = self.nodes[label]
         self.record.stage = label.replace("-", "_")
         self.record.snapshot["node"] = node["id"]
-        self.last_message = message or LABELS[label]
-        self.record.save(self.last_message)
-        self.progress(self.record.stage, self.last_message)
+        text = message or LABELS[label]
+        self.record.save(text)
+        self.progress(self.record.stage, text)
 
     def _params(self, stage=""):
         params = self.record.task.params
@@ -130,15 +141,25 @@ class Flow:
         if stage == "settings":
             result.update({k: params[k] for k in ("country", "timezone", "currency")})
         if stage in ("payment", "billing"):
-            result["billing"] = params.get("billing", {})
+            card_fields = {"card_number", "expiry", "cvv"}
+            result["billing"] = {
+                key: value
+                for key, value in params.get("billing", {}).items()
+                if key == "name" or (key in card_fields) == (stage == "payment")
+            }
         if stage == "identity":
             result["identity"] = params.get("identity", {})
         return result
 
     def _read(self, stage=""):
-        return self.bridge.send("page", request={
-            "action": "read", "mode": self.mode, "params": self._params(stage),
-        })
+        return self.bridge.send(
+            "page",
+            request={
+                "action": "read",
+                "mode": self.mode,
+                "params": self._params(stage),
+            },
+        )
 
     def _verify(self, page):
         stage = page.get("stage")
@@ -177,11 +198,13 @@ class Flow:
             raise Unconfirmed("本次任务已执行过该动作，请核对原回执。")
         permission = {"permit": grant, "actionId": action}
         if grant == "pay":
-            if (page.get("amount") != auth["amount"] or page.get("currency") != auth["currency"]):
+            if page.get("amount") != auth["amount"] or page.get("currency") != auth["currency"]:
                 raise Pause("应付金额或币种与本次授权不匹配。")
             permission.update(amount=auth["amount"], currency=auth["currency"])
         if page.get("acceptsTerms") and "terms" not in auth["actions"]:
             raise Pause("本次任务未授权接受条款。")
+        if page.get("acceptsTerms"):
+            permission["termsAllowed"] = True
         return permission
 
     def _acknowledge(self, page):
@@ -200,10 +223,14 @@ class Flow:
             )
         else:
             acknowledged = stage in {"verification", "verified", "reviewing", "rejected", "supplement"}
-            if action in ("identity.front", "identity.back"):
-                acknowledged = acknowledged or (
-                    stage == "identity" and page.get("actionId") in ("identity.back", "identity.document")
-                    and page["actionId"] != action
+            # Several verification forms share one URL and the same top-level
+            # stage. Only advance when a distinct known subtask is present.
+            next_id = page.get("actionId")
+            if stage == "identity" and page.get("required") == "submit_identity":
+                acknowledged = (
+                    ACTIONS_BY_ID.get(next_id) == "submit_identity"
+                    and next_id != action
+                    and next_id not in self.state.get("used", [])
                 )
         if not acknowledged:
             return False
@@ -213,6 +240,8 @@ class Flow:
 
     def _advance(self, page):
         stage = page["stage"]
+        if self.stop():
+            raise Pause("已暂停，等待从原任务继续。")
         if self.mode == "check":
             raise Pause("状态查询已停止，未执行写入。")
         auth = self._permit(page)
@@ -220,10 +249,18 @@ class Flow:
             self.state["pending"] = auth["actionId"]
             self.state.setdefault("used", []).append(auth["actionId"])
             self.record.save("正在核对提交结果。")
-        result = self.bridge.send("page", documentId=page["documentId"], request={
-            "action": "advance", "expectedStage": stage, "mode": self.mode,
-            "params": self._params(stage), **auth,
-        })
+        result = self.bridge.send(
+            "page",
+            documentId=page["documentId"],
+            paymentDocument=page.get("paymentDocument"),
+            request={
+                "action": "advance",
+                "expectedStage": stage,
+                "mode": self.mode,
+                "params": self._params(stage),
+                **auth,
+            },
+        )
         if result.get("error") or not result.get("changed"):
             if result.get("error") == "page-changed":
                 # A navigation can destroy the listener before its reply arrives.
@@ -232,13 +269,13 @@ class Flow:
 
     def _review(self, page):
         now = self.clock()
+        self.record.snapshot["checked_at"] = datetime.fromtimestamp(now, UTC).isoformat()
         if self.mode == "check" and not self.review_only:
             return "reviewing", OUTCOMES["reviewing"]
         if not self.review_only:
             self.state["review_until"] = now + 300
             self.review_only = True
             self._minimize()
-        self.record.snapshot["checked_at"] = datetime.fromtimestamp(now, UTC).isoformat()
         remaining = self.state["review_until"] - now
         if remaining <= 0:
             return "reviewing", OUTCOMES["reviewing"]
@@ -246,17 +283,21 @@ class Flow:
         self._wait(min(self.interval, remaining))
         if self.clock() >= self.state["review_until"]:
             return "reviewing", OUTCOMES["reviewing"]
-        if page.get("onPolicy"):
-            result = self.bridge.send("refresh", documentId=page["documentId"])
-            if result.get("error"):
-                raise Unconfirmed("审核页已切换，请核实最新状态。")
-        else:
-            raise Pause("已送审，请在验证状态页继续查询。")
-        self._wait(0.5)
+        self._refresh(page)
         return None
 
+    def _refresh(self, page):
+        result = self.bridge.send("refresh", documentId=page["documentId"], target=self._params())
+        if result.get("error"):
+            raise Unconfirmed("审核页已切换，请核实最新状态。")
+        if result.get("reload"):
+            self.refreshing_document = page["documentId"]
+        self._wait(0.5)
+
     def _minimize(self):
-        self.record.task = replace(self.record.task, params=self._params(), mode="check", authorization={"actions": []})
+        self.record.task = replace(
+            self.record.task, params=self._params(), mode="check", authorization={"actions": []}
+        )
 
     def _check_result(self, page):
         stage = page["stage"]
@@ -275,7 +316,11 @@ class Flow:
         params = self._params()
         self._report("workspace")
         opened = self.bridge.send(
-            "start", mode=self.mode, email=params["email"], tab=self.state.get("tab"),
+            "start",
+            mode=self.mode,
+            email=params["email"],
+            tab=self.state.get("tab"),
+            allowSettings="settings" in self.record.task.authorization["actions"],
         )
         if opened.get("error"):
             raise Pause(ERRORS.get(opened["error"], "打开 Ads 失败，请核对环境。"))
@@ -284,12 +329,35 @@ class Flow:
             self.record.save("已绑定 Ads 页面。")
         return self._loop()
 
+    def _open_policy(self, page):
+        if self.mode == "create" and not self.state.get("created"):
+            raise Pause("已进入现有 Ads 工作区，首次开户任务已暂停。请核对账号或选择接续。")
+        language = page.get("language", "").lower()
+        change = self.mode != "check" and bool(language) and not language.startswith("en")
+        if change and "settings" not in self.record.task.authorization["actions"]:
+            raise Pause(ERRORS["language-authorization"])
+        reply = self.bridge.send(
+            "policy", documentId=page["documentId"], ensureEnglish=change, target=self._params()
+        )
+        if reply.get("error"):
+            raise Pause(ERRORS.get(reply["error"], ERRORS["page-changed"]))
+        self.visited_policy = True
+        self.resume_check = False
+
     def _loop(self):
         deadline = self.clock() + 45
         attempts = 0
+        actions = 0
         while not self.stop():
             page = self._read()
             stage, error = page.get("stage", "unknown"), page.get("error")
+            if self.refreshing_document:
+                if not page.get("documentId") or page["documentId"] == self.refreshing_document:
+                    if self.clock() >= deadline:
+                        raise Unconfirmed("审核状态页未重新加载，请核对当前环境。")
+                    self._wait(0.5)
+                    continue
+                self.refreshing_document = None
             if error and error not in {"identity-missing", "ambiguous-dialog"}:
                 raise Pause(ERRORS.get(error, "请核对当前页面和任务所需资料。"))
             if stage in {"loading", "unknown"} or error:
@@ -299,7 +367,26 @@ class Flow:
                 continue
             if stage == "manual":
                 raise Pause(ERRORS["manual"])
+            if stage == "accounts":
+                if not self._params()["cid"] or self.mode == "create" or self.selected_account:
+                    raise Pause(ERRORS["identity-ambiguous"])
+                self.selected_account = True
+                self.bridge.send(
+                    "page",
+                    documentId=page["documentId"],
+                    request={
+                        "action": "select-account",
+                        "mode": self.mode,
+                        "params": self._params(),
+                    },
+                )
+                self._wait(1)
+                continue
             self._verify(page)
+            if self.resume_check and page.get("onPolicy"):
+                self.resume_check = False
+                self._refresh(page)
+                continue
             if stage != self.last_stage:
                 self.last_stage = stage
                 self._report(stage)
@@ -316,13 +403,9 @@ class Flow:
                 self._wait(0.6)
                 continue
             if stage == "workspace":
-                if self.mode == "create" and not self.state.get("created"):
-                    raise Pause("已进入现有 Ads 工作区，首次开户任务已暂停。请核对账号或选择接续。")
                 if not self.visited_policy:
-                    reply = self.bridge.send("policy", documentId=page["documentId"])
-                    if reply.get("error"):
-                        raise Pause(ERRORS["page-changed"])
-                    self.visited_policy = True
+                    self._open_policy(page)
+                    deadline = self.clock() + 45
                 elif self.clock() >= deadline:
                     raise Pause("无法进入广告客户验证页。")
                 self._wait(0.6)
@@ -344,9 +427,10 @@ class Flow:
                 raise Pause("缺少本步骤需要的任务资料，请补充后继续。")
             if page.get("error"):
                 raise Pause(ERRORS.get(page["error"], "无法确认该步骤的表单或可用操作，已暂停。"))
-            if attempts >= 50 or self.clock() >= deadline:
+            if attempts >= 50 or actions >= 240 or self.clock() >= deadline:
                 raise Pause("当前页面长时间未能完成，已暂停并保留原现场。")
             attempts += 1
+            actions += 1
             self._advance(page)
             self._wait(0.6)
         raise Pause("已按照停止请求暂停执行。")

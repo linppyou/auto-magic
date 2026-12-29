@@ -1,14 +1,14 @@
 # Auto Magic · Automa 本机预览
 
-客户端已接入 0.2.1 扩展，详见[桌面使用说明](../../client/README.md#运行工作流)。本目录还提供独立的开发者试跑工具。成员可以在扩展里输入虚构测试编号、选择演示名称，点击「填写并预览」，也可以打开中文编辑器运行预置工作流。每次新建一个标签页，表单只有两个字段，没有提交控件。预置示例使用内置表单，可以离线运行。请勿导入来源不明的流程、登录云端或输入真实资料。
+0.3.0 包含原有的内置表单预览、Gmail 和 Ads 节点，以及独立的 Google Ads 首次开户与验证流程。[运行说明](../../client/README.md#google-ads-开户与验证)包括授权、任务输入和审核续查。
 
-桌面入口继续使用锁定的 0.2.1 扩展。浏览器工作流编辑器可加载 0.2.9。常规「打开」操作和总控页面不会加载扩展。详见[选型、范围和实测](../../第二阶段实施计划.md)。
+管理员通过客户端的「管理员调试」打开原生 Automa 编辑器，按执行按钮后选择本次参数，可用「导出发布文件」生成仅含节点和连线的工作流定义。初始定义为 [ads-onboarding.automa.json](extension/ads-onboarding.automa.json)。旧广告系列创建节点与首次开户入口分别执行。
 
 ## 在编辑器里试跑新标签页
 
 在「工作流编辑器」新建流程。从左侧拖入「新建标签页」，把「触发器」的输出端连到该节点的输入端。触发类型使用「手动开始」。双击新节点，网址填 `about:blank` 或完整的 HTTP(S) 网址。等右上角出现蓝点后点「保存」，再点击三角形「执行」。
 
-0.2.1 可直接试跑这条两节点流程。缺少连线、网址格式错误和不支持的节点会显示提示。客户端「运行工作流」继续读取包内两条预览流程。
+可以直接试跑这条两节点流程。缺少连线、网址格式错误和不支持的节点会显示提示。客户端「运行工作流」继续读取包内两条预览流程。
 
 ## Gmail 显示语言
 
@@ -22,7 +22,7 @@
 
 0.2.6 可以在 Ads 语言节点后接上「打开 Ads 新建广告系列」。节点在同一账号的 Ads 标签页点击 Create 和 Campaign，确认显示「Tell us about your business」后结束。
 
-「填写 Ads 网站并准备账号设置」节点从每次运行的「任务参数」读取网址并点 Next。若 Ads 显示开户向导，节点会依次清理业务描述与建议、跳过账号关联、选择 Set up an account only，再准备确认页上的账号设置。0.2.9 支持在节点数据中显式启用 `allowSalesObjective`。启用后，遇到 Choose your objective 时会选 Sales 并点 Continue，在 Select a campaign type 停止。
+「填写 Ads 网站并准备账号设置」节点从每次运行的「任务参数」读取网址并点 Next。若 Ads 显示开户向导，节点会依次清理业务描述与建议、跳过账号关联、选择 Set up an account only，再准备确认页上的账号设置。旧广告系列流程支持在节点数据中显式启用 `allowSalesObjective`。启用后，遇到 Choose your objective 时会选 Sales 并点 Continue，在 Select a campaign type 停止。
 
 ## 从固定源码构建
 
@@ -37,14 +37,15 @@ uv run --no-sync python -m deploy.automa build
 
 | dist/automa/ 产物 | 用法 |
 | --- | --- |
-| auto-magic-preview-0.2.9.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
-| auto-magic-preview-0.2.9-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
+| auto-magic-preview-0.3.0.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
+| auto-magic-preview-0.3.0-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
 | *.zip.sha256 | 构建机生成的文件校验值。独立核对受信任构建结果，摘要本身不提供发布者身份认证 |
 | preview.automa.json、grouped.automa.json | 普通登记和分组登记的原生工作流。直接导入时使用本机回环测试页，客户端调用时改为扩展内置表单 |
+| ads-onboarding.automa.json | 供管理员编辑和手动发布的开户流程定义，不含任务资料 |
 
 ## 桌面接入
 
-客户端从内置受信摘要识别 ZIP，安装版读取随应用提供的文件，源码模式从 dist/automa/ 读取。构建 Windows 安装版前需备好受信构建机留存的 `auto-magic-preview-0.2.1.zip`。本目录当前构建目标为编辑器 0.2.9，不能用这个文件替代 0.2.1。若更新扩展，需要重新检查图、权限、入口和测试结果，再显式更新 `client/workflows/bundle.py` 的版本、扩展 ID 和摘要。不要在运行时信任任意相邻校验文件。
+客户端从 [bundle.py](../../client/workflows/bundle.py) 读取受信任的版本与 SHA-256 摘要。源码调试读取 `dist/automa/auto-magic-preview-0.3.0.zip`，打包工具校验后将同一文件放入安装版。构建物有变动时需复核受信构建产物再更新固定摘要。
 
 `preview.automa.json` 和 `grouped.automa.json` 分别定义普通、带分组的图。扩展入口 `overlay/desktop.js` 仅接收本机客户端的结构化值。扩展离屏页从包内取图，监听 Automa 终态，从绑定的标签页读回两个值及事件凭据。客户端使用本机 Chromium 调试连接，仅选择固定扩展的服务进程，没有开放接收网页命令的 HTTP 端口。连接逻辑使用 websocket-client，Playwright 仅供独立测试。
 
@@ -60,7 +61,7 @@ AM_TEST_AUTOMA=1 uv run --no-sync python -m pytest -q tests/test_workflows.py te
 
 ```powershell
 $environment = '2069996343'
-$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.2.9.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.3.0.zip -Algorithm SHA256).Hash.ToLowerInvariant()
 # 先将 $sha 与受信构建机的 .sha256 文件比对
 uv run --no-sync python -m deploy.automa hub --environment $environment --sha256 $sha --interactive
 ```

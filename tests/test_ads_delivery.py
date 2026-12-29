@@ -1,0 +1,212 @@
+"""Client-to-console delivery and opt-in read-only Mac HubStudio acceptance."""
+
+import json
+import os
+import secrets
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from test_ads_signup_live import chromium as chromium
+from test_ads_signup_live import prepared_tab
+from test_delivery import system as system
+
+from client import ads, ads_browser, ads_catalog, reporting, storage
+from client.ads_inputs import parse_request
+from client.hubstudio import Environments
+from client.tasks import journal
+
+CATALOG = "admin/workflows/ads-onboarding"
+
+
+@pytest.mark.skipif(
+    os.environ.get("AM_TEST_AUTOMA") != "1", reason="requires built extension and Chromium"
+)
+def test_desktop_form_to_packaged_extension_and_console(system, chromium, monkeypatch):
+    """One click across the real Qt form, local executor, MV3 bundle and task API."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from client.hubstudio.api import Row
+    from client.tasks.resources import Sample
+    from client.ui import Window
+
+    publish(system, 0, "1.0.0")
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    page.evaluate("render('verification');render('verified')")
+
+    class FixtureBrowser:
+        def send(self, op, **payload):
+            if op == "start":
+                payload["tab"] = tab
+            return bridge.send(op, **payload)
+
+    @contextmanager
+    def session(hub, code, resume_marker=None):
+        assert code == "10001"
+        yield FixtureBrowser(), SimpleNamespace(marker="temporary")
+
+    monkeypatch.setattr(ads_browser, "session", session)
+    app = QApplication.instance() or QApplication([])
+    window = Window(system.data)
+    monkeypatch.setattr(window.hub, "refresh", lambda **kw: [Row("10001", "测试", "已关闭", "", "打开")])
+    monkeypatch.setattr(window.hub, "close", lambda *args, **kwargs: "closed")
+    monkeypatch.setattr(window.monitor, "read", lambda **kwargs: Sample(5, 4096, 8192))
+
+    def settle():
+        deadline = time.monotonic() + 15
+        while window._active:
+            app.processEvents()
+            page.wait_for_timeout(10)
+            assert time.monotonic() < deadline
+        app.processEvents()
+
+    try:
+        window.show()
+        window.show_page(5)
+        settle()
+        view = window.ads
+        assert view.version == "1.0.0" and view.editor.isVisible()
+        view.env.setCurrentIndex(view.env.findData("10001"))
+        view.task_id.setText("desk-check")
+        view.cid.setText("1234567890")
+        assert view.run.isEnabled()
+        view.run.click()
+        view.run.click()
+        settle()
+        assert len(view.records) == 1 and view.records[0]["status"] == "verified", view.notice.text()
+        assert view.table.item(0, 4).text() == "已通过验证"
+        assert not view.cid.text() and page.evaluate("steps.length") == 0
+        uploaded = system.api.get("dashboard/tasks").raise_for_status()
+        assert uploaded.json()["total"] == 1 and uploaded.json()["items"][0]["status"] == "verified"
+        assert "desk-check" not in uploaded.text and "1234567890" not in uploaded.text
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def publish(system, revision, version, interval=15):
+    path = Path("deploy/automa/extension/ads-onboarding.automa.json")
+    graph = json.loads(path.read_text())["drawflow"]
+    graph["nodes"][-1]["data"]["intervalSeconds"] = interval
+    return (
+        system.api.post(
+            CATALOG + "/publish",
+            json={"graph": graph, "version": version, "expected_revision": revision},
+        )
+        .raise_for_status()
+        .json()
+    )
+
+
+def test_published_flow_heartbeat_late_member_and_rollback(system, tmp_path, monkeypatch):
+    member = tmp_path / "member"
+    storage.initialize(member)
+    credentials = dict(username="ads-member", password=secrets.token_urlsafe(24))
+    system.api.post("admin/users", json=credentials).raise_for_status()
+    publish(system, 0, "1.0.0")
+    profile = reporting.login(member, system.url, "测试客户端", **credentials)
+    reporting.heartbeat(profile, 0, data_dir=member)
+    assert ads_catalog.cached(member)["role"] == "member"
+    assert ads_catalog.definition(member, profile, "")[0] == "1.0.0"
+    with pytest.raises(storage.ClientError, match="管理员"):
+        ads.open_editor(member, "123")
+    release = publish(system, 1, "1.0.1", 20)
+    reporting.heartbeat(profile, 0, data_dir=member)
+    assert ads_catalog.definition(member, profile, "")[0] == "1.0.1"
+    task = parse_request(
+        {"task_id": "task-one", "environment": "123", "mode": "check", "params": {"cid": "1234567890"}}
+    )
+    record = ads._new(member, profile, task)
+    system.api.post(CATALOG + "/1.0.0/activate", json={"expected_revision": 2}).raise_for_status()
+    reporting.heartbeat(profile, 0, data_dir=member)
+    assert ads_catalog.definition(member, profile, "")[0] == "1.0.0"
+    assert ads_catalog.definition(member, profile, record.version, release["digest"])[0] == "1.0.1"
+
+    class Browser:
+        def send(self, op, **kw):
+            if op == "start":
+                return {"ok": True, "tab": 44}
+            assert op == "page" and kw["request"]["action"] == "read"
+            return {
+                "stage": "verified",
+                "verification": "verified",
+                "identity": {"cid": "1234567890"},
+                "documentId": "doc",
+                "account": "existing",
+            }
+
+    @contextmanager
+    def session(hub, code, resume_marker=None):
+        yield Browser(), SimpleNamespace(marker="marker")
+
+    monkeypatch.setattr(ads_browser, "session", session)
+    result = ads.resume(member, task.task_id, hub=SimpleNamespace(close=lambda *a, **kw: None))
+    assert result["status"] == "verified"
+    assert result["version"] == "1.0.1"
+    assert journal.flush(member, profile) > 0
+    task_run = system.api.get("dashboard/tasks").raise_for_status().json()["items"][0]
+    assert task_run["workflow_id"] == "ads-onboarding" and task_run["status"] == "verified"
+    assert task_run["version"] == "1.0.1" and task_run["member"] == profile.member
+    detail = system.api.get("dashboard/tasks/" + task_run["run_id"]).raise_for_status()
+    assert "1234567890" not in detail.text and task.task_id not in detail.text
+    reporting.logout(member)
+    assert ads_catalog.cached(member)["items"] == []
+    assert not ads.history(member)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("AM_TEST_ADS_HUB_ENV"), reason="requires an authorized local Ads test environment"
+)
+def test_read_only_real_ads_held_environment_and_recheck(system):
+    """Only check a unique existing account, no task data or CID in the report."""
+    code = os.environ["AM_TEST_ADS_HUB_ENV"]
+    assert code.isdecimal()
+    publish(system, 0, "1.0.0")
+    root = system.data
+    reporting.heartbeat(system.profile, 0, data_dir=root)
+    hub = Environments(root)
+    assert code in hub.api.list_environments()
+    assert hub.api.statuses([code])[code].code == "3"
+    try:
+        with ads_browser.session(hub, code) as (bridge, hold):
+            opened = bridge.send("start", mode="check", email="")
+            assert opened.get("tab")
+            deadline = time.monotonic() + 45
+            while True:
+                state = bridge.send("page", request={"action": "read", "mode": "check", "params": {}})
+                assert state.get("error") not in {"identity-ambiguous", "sign-in"}
+                cid = state.get("identity", {}).get("cid")
+                if cid:
+                    break
+                if time.monotonic() >= deadline:
+                    pytest.fail("Unable to verify a unique customer in the designated Ads workspace")
+                time.sleep(0.45)
+            task = parse_request(
+                {"task_id": "read-only", "environment": code, "mode": "check", "params": {"cid": cid}}
+            )
+            record = ads._new(root, system.profile, task)
+            record.state.update(marker=hold.marker, tab=opened["tab"])
+            record.save("等待原环境查询", "paused")
+
+        result = ads.resume(root, task.task_id, hub=hub)
+        print("Read-only result", result["status"], result.get("verification"), result["message"])
+        assert result["status"] in {"reviewing", "verified", "completed", "rejected", "supplement"}
+        if result["status"] == "reviewing":
+            assert hub.api.statuses([code])[code].code == "0"
+            repeated = ads.resume(root, task.task_id, hub=Environments(root))
+            print("Rechecked after reconnect", repeated["status"])
+            assert repeated["status"] in {"reviewing", "verified", "completed", "rejected", "supplement"}
+        assert journal.flush(root, system.profile) > 0
+        remote = system.api.get("dashboard/tasks").raise_for_status()
+        assert code not in remote.text and cid not in remote.text
+        assert remote.json()["items"][0]["workflow_id"] == "ads-onboarding"
+    finally:
+        # This opt-in test owns a temporary extension directory and test profile.
+        # Release only the test launch after verifying the retained window.
+        held = storage.holds(root).get(code)
+        if held and held.state == "OWNED":
+            hub.close(code, expected=held)

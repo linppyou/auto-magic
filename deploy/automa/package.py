@@ -111,6 +111,7 @@ def manifest(original: dict) -> dict:
                     "https://ads.google.com/",
                     "https://ads.google.com/signup*",
                     "https://ads.google.com/aw/signup/*",
+                    "https://ads.google.com/aw/signup",
                     "https://ads.google.com/aw/policy/account*",
                     "https://ads.google.com/aw/campaigns*",
                     "https://ads.google.com/aw/overview*",
@@ -121,6 +122,15 @@ def manifest(original: dict) -> dict:
                 "js": ["adsSignup.bundle.js"],
                 "run_at": "document_idle",
                 "all_frames": False,
+            },
+            {
+                "matches": [
+                    "https://pay.google.com/*",
+                    "https://payments.google.com/*",
+                ],
+                "js": ["adsSignup.bundle.js"],
+                "run_at": "document_idle",
+                "all_frames": True,
             },
         ],
         "sandbox": original["sandbox"],

@@ -2,6 +2,7 @@ import {
   ADS_ORIGIN, ADS_PREFERENCES, ADS_LANGUAGE_MESSAGE, englishDisplayChoice, englishUSChoice, sameAdsAccount,
 } from '@/workflowEngine/ads-language';
 import { isEnglish } from '@/workflowEngine/gmail-language';
+import { currentAccount } from './ads-signup';
 
 const visible = element => element.getClientRects().length > 0;
 const label = element => element?.innerText.split('\n')[0].trim() ?? '';
@@ -41,7 +42,7 @@ async function waitFor(read, milliseconds) {
   return null;
 }
 
-async function prepareSave(panel, account, allowAutomaticNumberFormat) {
+async function prepareSave(panel, account, allowAutomaticNumberFormat, stillBound) {
   const { language, numberFormat, locale } = readControls(panel);
   const originalFormat = label(numberFormat);
   if (!language || !originalFormat) return { status: 'unavailable' };
@@ -54,7 +55,7 @@ async function prepareSave(panel, account, allowAutomaticNumberFormat) {
       .filter(visible).filter(option => englishUSChoice(label(option), locale));
     return options.length === 1 ? options[0] : null;
   }, 5000);
-  if (!target || !scopedPage(account)) return { status: 'option-unavailable' };
+  if (!target || !scopedPage(account) || !stillBound()) return { status: 'option-unavailable' };
   target.click();
 
   const updated = await waitFor(() => {
@@ -74,8 +75,11 @@ async function prepareSave(panel, account, allowAutomaticNumberFormat) {
 }
 
 chrome.runtime.onMessage.addListener((request, sender, respond) => {
+  const signup = sender.url === chrome.runtime.getURL('auto-magic.html');
   if (request?.type !== ADS_LANGUAGE_MESSAGE || sender.id !== chrome.runtime.id
-      || sender.url !== chrome.runtime.getURL('background.bundle.js') || !scopedPage(request.account)) return;
+      || (!signup && sender.url !== chrome.runtime.getURL('background.bundle.js')) || !scopedPage(request.account)) return;
+  const stillBound = () => !signup || (request.target?.cid && !currentAccount(request.target, false).error);
+  if (!stillBound()) return;
 
   const panel = preferencesPanel();
   if (!panel) return;
@@ -95,9 +99,9 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
     return;
   }
   if (request.action !== 'save') return;
-  prepareSave(panel, request.account, request.allowAutomaticNumberFormat).then(({ status, save }) => {
+  prepareSave(panel, request.account, request.allowAutomaticNumberFormat, stillBound).then(({ status, save }) => {
     respond({ status });
-    if (save?.isConnected && !disabled(save) && scopedPage(request.account)) save.click();
+    if (save?.isConnected && !disabled(save) && scopedPage(request.account) && stillBound()) save.click();
   }, () => respond({ status: 'unavailable' }));
   return true;
 });

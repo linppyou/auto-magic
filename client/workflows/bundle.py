@@ -12,7 +12,7 @@ from ..storage import ClientError
 EXTENSION_ID = "bhfeckjpiklohfnjbafnkpncpkoilajc"
 VERSION = "0.3.0"
 PACKAGE = f"auto-magic-preview-{VERSION}.zip"
-DIGEST = "14a8b1d9a4358fa3fe7ec5ecd57f2a681a8dadb7be280624644e4b88c08cf66f"
+DIGEST = "d69967cefd50d8bf92ce5b8f28ebc15be7652ca0bb1c600f52f67161dc12324c"
 
 
 def archive_path() -> Path:

@@ -39,6 +39,7 @@ def test_preview_permissions_and_graph():
         ads_language_script,
         ads_campaign_script,
         signup_script,
+        payment_script,
     ) = config["content_scripts"]
     assert script["include_globs"] == [package.URL, package.WEB_URL]
     assert not script["all_frames"] and "<all_urls>" not in str(script)
@@ -62,6 +63,8 @@ def test_preview_permissions_and_graph():
     assert not signup_script["all_frames"]
     assert "https://ads.google.com/aw/signup/*" in signup_script["matches"]
     assert "https://ads.google.com/aw/policy/account*" in signup_script["matches"]
+    assert payment_script["matches"] == ["https://pay.google.com/*", "https://payments.google.com/*"]
+    assert payment_script["all_frames"] and payment_script["js"] == ["adsSignup.bundle.js"]
     workflow = json.loads(package.WORKFLOW.read_bytes())
     nodes = workflow["drawflow"]["nodes"]
     assert [x["label"] for x in nodes] == ["trigger", "new-tab", "forms", "forms"]

@@ -140,6 +140,9 @@ def initialize(data_dir: Path) -> None:
                 message TEXT NOT NULL, updated TEXT NOT NULL, key_ref TEXT, sealed BLOB,
                 snapshot TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(owner,task_id)
             );
+            CREATE TABLE IF NOT EXISTS ads_cleanup (
+                owner TEXT NOT NULL, key_ref TEXT NOT NULL, PRIMARY KEY(owner,key_ref)
+            );
             CREATE TABLE IF NOT EXISTS environment_holds (
                 group_code TEXT, container_code TEXT, marker TEXT NOT NULL,
                 state TEXT NOT NULL, pid INTEGER, created REAL,

@@ -219,6 +219,13 @@ class Window(Desktop):
         self._flush()
 
     def _runtime(self):
+        if self.ads and "ads-run" in self._active:
+            sample = self.monitor.read()
+            running, queued, blocked = self.ads.usage
+            return Runtime(
+                cpu_percent=sample.cpu, available_mb=sample.available_mb, max_concurrency=self.limit,
+                running=running, queued=queued, blocked_reason=blocked,
+            )
         dispatcher = self.dispatcher
         if dispatcher:
             return dispatcher.runtime()

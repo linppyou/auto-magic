@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ from .ads_inputs import AdsRequest, parse_request
 from .storage import ClientError, vault
 
 PUBLIC = "task_id,environment,mode,version,stage,status,message,updated,snapshot"
-RESUMABLE = {"running", "paused", "unknown", "reviewing", "supplement"}
+RESUMABLE = {"queued", "running", "paused", "unknown", "reviewing", "supplement"}
 
 
 def _origin(owner: str) -> str:
@@ -32,7 +33,11 @@ def _public(row) -> dict:
 
 
 def history(root: Path) -> list[dict]:
-    owner = storage.profile(root).device_id
+    profile = storage.profile(root)
+    if not profile.token_ref:
+        return []
+    owner = profile.device_id
+    retry_cleanup(root, owner)
     with closing(storage._read(root)) as db:
         rows = db.execute(
             f"SELECT {PUBLIC} FROM ads_runs WHERE owner=? ORDER BY updated DESC LIMIT 1000", (owner,)
@@ -51,6 +56,18 @@ def _stamp() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def retry_cleanup(root: Path, owner: str) -> None:
+    """Retry vault removal after a crash without retaining the temporary payload."""
+    with closing(storage._read(root)) as db:
+        pending = db.execute("SELECT key_ref FROM ads_cleanup WHERE owner=?", (owner,)).fetchall()
+    for row in pending:
+        if vault.forget(_origin(owner), row["key_ref"]):
+            with storage.writing(root) as db:
+                db.execute(
+                    "DELETE FROM ads_cleanup WHERE owner=? AND key_ref=?", (owner, row["key_ref"])
+                )
+
+
 @dataclass
 class Checkpoint:
     root: Path
@@ -66,10 +83,16 @@ class Checkpoint:
     stage: str = "ads_target"
 
     def _aad(self) -> bytes:
-        return json.dumps([
-            "ads-1", self.owner, self.task.task_id, self.task.environment,
-            self.version, graph_digest(self.graph),
-        ]).encode()
+        return json.dumps(
+            [
+                "ads-1",
+                self.owner,
+                self.task.task_id,
+                self.task.environment,
+                self.version,
+                graph_digest(self.graph),
+            ]
+        ).encode()
 
     def _seal(self) -> bytes:
         # Never put raw task data in the UI history, timeline or reporting outbox.
@@ -78,22 +101,7 @@ class Checkpoint:
         return nonce + AESGCM(self.key).encrypt(nonce, json.dumps(payload).encode(), self._aad())
 
     def begin(self):
-        self.key = AESGCM.generate_key(bit_length=256)
-        origin = _origin(self.owner)
-        self.key_ref = vault.write(origin, base64.b64encode(self.key).decode("ascii"))
-        try:
-            with storage.writing(self.root) as db:
-                db.execute(
-                    """INSERT INTO ads_runs
-                       (owner,task_id,environment,mode,version,digest,stage,status,message,updated,key_ref,sealed)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (self.owner, self.task.task_id, self.task.environment, self.task.mode, self.version,
-                     graph_digest(self.graph), self.stage, "running", "已保存任务", _stamp(),
-                     self.key_ref, self._seal()),
-                )
-        except Exception:
-            vault.forget(origin, self.key_ref)
-            raise
+        enqueue([self])
 
     @classmethod
     def restore(cls, root: Path, row):
@@ -103,18 +111,37 @@ class Checkpoint:
         try:
             key = base64.b64decode(key, validate=True)
             data = row["sealed"]
-            aad = json.dumps([
-                "ads-1", row["owner"], row["task_id"], row["environment"], row["version"], row["digest"],
-            ]).encode()
+            aad = json.dumps(
+                [
+                    "ads-1",
+                    row["owner"],
+                    row["task_id"],
+                    row["environment"],
+                    row["version"],
+                    row["digest"],
+                ]
+            ).encode()
             payload = json.loads(AESGCM(key).decrypt(data[:12], data[12:], aad))
             task = parse_request(payload["task"])
             graph = normalize_graph(payload["graph"])
-            if (task.task_id != row["task_id"] or task.environment != row["environment"]
-                    or graph_digest(graph) != row["digest"]):
+            if (
+                task.task_id != row["task_id"]
+                or task.environment != row["environment"]
+                or graph_digest(graph) != row["digest"]
+            ):
                 raise ValueError
             return cls(
-                root, row["owner"], task, row["version"], graph, payload["draft"], payload["state"],
-                json.loads(row["snapshot"]), row["key_ref"], key, row["stage"],
+                root,
+                row["owner"],
+                task,
+                row["version"],
+                graph,
+                payload["draft"],
+                payload["state"],
+                json.loads(row["snapshot"]),
+                row["key_ref"],
+                key,
+                row["stage"],
             )
         except (ValueError, TypeError, KeyError, InvalidTag):
             raise ClientError("本机任务解密或完整性校验失败，请核对原账号和版本。") from None
@@ -127,16 +154,81 @@ class Checkpoint:
             result = db.execute(
                 """UPDATE ads_runs SET stage=?,status=?,message=?,updated=?,snapshot=?,sealed=?,key_ref=?
                    WHERE owner=? AND task_id=? AND key_ref=?""",
-                (self.stage, status, message, stamp, json.dumps(self.snapshot), sealed,
-                 self.key_ref if retain else None, self.owner, self.task.task_id, self.key_ref),
+                (
+                    self.stage,
+                    status,
+                    message,
+                    stamp,
+                    json.dumps(self.snapshot),
+                    sealed,
+                    self.key_ref if retain else None,
+                    self.owner,
+                    self.task.task_id,
+                    self.key_ref,
+                ),
             )
             if result.rowcount != 1:
                 raise ClientError("任务记录已变化，已停止执行。")
+            if not retain:
+                db.execute("INSERT OR IGNORE INTO ads_cleanup VALUES(?,?)", (self.owner, self.key_ref))
         if not retain:
-            vault.forget(_origin(self.owner), self.key_ref)
             self.key = b""
+            retry_cleanup(self.root, self.owner)
         return {
-            "task_id": self.task.task_id, "environment": self.task.environment,
-            "mode": self.task.mode, "version": self.version, "stage": self.stage,
-            "message": message, "status": status, "updated": stamp, **self.snapshot,
+            "task_id": self.task.task_id,
+            "environment": self.task.environment,
+            "mode": self.task.mode,
+            "version": self.version,
+            "stage": self.stage,
+            "message": message,
+            "status": status,
+            "updated": stamp,
+            **self.snapshot,
         }
+
+
+def enqueue(records: list[Checkpoint]) -> None:
+    """Encrypt a batch before committing any queue rows or opening a browser."""
+    if not records:
+        return
+    root, owner = records[0].root, records[0].owner
+    entries = []
+    issued = []
+    try:
+        for record in records:
+            if record.root != root or record.owner != owner or record.key_ref:
+                raise ClientError("任务所属的本机账号不一致或已入队。")
+            record.key = AESGCM.generate_key(bit_length=256)
+            record.key_ref = vault.write(_origin(owner), base64.b64encode(record.key).decode("ascii"))
+            issued.append(record)
+            entries.append(
+                (
+                    owner,
+                    record.task.task_id,
+                    record.task.environment,
+                    record.task.mode,
+                    record.version,
+                    graph_digest(record.graph),
+                    record.stage,
+                    "queued",
+                    "已加密暂存，等待运行。",
+                    _stamp(),
+                    record.key_ref,
+                    record._seal(),
+                )
+            )
+        with storage.writing(root) as db:
+            db.executemany(
+                """INSERT INTO ads_runs
+                   (owner,task_id,environment,mode,version,digest,stage,status,message,updated,key_ref,sealed)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                entries,
+            )
+    except Exception as exc:
+        for record in issued:
+            vault.forget(_origin(owner), record.key_ref)
+            record.key_ref = ""
+            record.key = b""
+        if isinstance(exc, sqlite3.IntegrityError):
+            raise ClientError("存在已登记的任务编号，请从原任务继续。") from None
+        raise

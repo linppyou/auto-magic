@@ -23,10 +23,12 @@ diff --git a/src/background/BackgroundEventsListeners.js b/src/background/Backgr
 index 0862029..4e2d6d8 100644
 --- a/src/background/BackgroundEventsListeners.js
 +++ b/src/background/BackgroundEventsListeners.js
-@@ -135,19 +135,25 @@ class BackgroundEventsListeners {
+@@ -135,19 +135,27 @@ class BackgroundEventsListeners {
    static async onRuntimeInstalled({ reason }) {
      try {
        if (reason === 'install') {
++        const existing = await browser.storage.local.get('workflows');
++        if (Object.keys(existing.workflows || {}).length) return;
 +        const example = await fetch(browser.runtime.getURL('preview.automa.json'))
 +          .then((response) => response.json());
 +        const tab = example.drawflow.nodes.find((node) => node.label === 'new-tab');
@@ -132,17 +134,22 @@ index 3f1279c..3891b40 100644
  
  async function fetchUserData() {
    try {
-@@ -347,9 +345,6 @@ watch(
+@@ -347,9 +345,11 @@ watch(
        return;
      }
  
 -    const { isFirstTime } = await browser.storage.local.get('isFirstTime');
 -    isUpdated.value = !isFirstTime && compare(currentVersion, prevVersion, '>');
 -
++    const access = await chrome.storage.session.get(['adsManaged', 'adsEditor']);
++    if (access.adsManaged && !access.adsEditor) {
++      window.location.replace(chrome.runtime.getURL('auto-magic.html'));
++      return;
++    }
      await Promise.allSettled([
        folderStore.load(),
        store.loadSettings(),
-@@ -363,18 +358,12 @@ watch(
+@@ -363,18 +363,12 @@ watch(
      await setI18nLanguage(store.settings.locale);
  
      await dataMigration();

@@ -1,4 +1,5 @@
 """Device-scoped Ads definitions. No task data or role grants in the published graph."""
+
 import json
 from contextlib import closing
 from pathlib import Path
@@ -17,7 +18,8 @@ def cached(root: Path) -> dict:
     with closing(storage._read(root)) as db:
         row = db.execute(
             """SELECT c.revision,c.role,c.version,v.digest FROM ads_catalog c LEFT JOIN ads_versions v
-               ON c.owner=v.owner AND c.version=v.version WHERE c.owner=?""", (profile.device_id,)
+               ON c.owner=v.owner AND c.version=v.version WHERE c.owner=?""",
+            (profile.device_id,),
         ).fetchone()
     if not profile.token_ref or not row:
         return {"revision": 0, "role": "member", "username": profile.member, "items": []}
@@ -72,7 +74,9 @@ def sync(root: Path, *, revision: int | None = None) -> dict:
     profile = storage.profile(root)
     if revision is not None:
         with closing(storage._read(root)) as db:
-            row = db.execute("SELECT revision FROM ads_catalog WHERE owner=?", (profile.device_id,)).fetchone()
+            row = db.execute(
+                "SELECT revision FROM ads_catalog WHERE owner=?", (profile.device_id,)
+            ).fetchone()
         if row and row["revision"] == revision:
             return {}
     data = _get(profile, "catalog")
@@ -90,7 +94,9 @@ def sync(root: Path, *, revision: int | None = None) -> dict:
     with storage.writing(root) as db:
         for item, graph in entries:
             db.execute(
-                "INSERT OR IGNORE INTO ads_versions(owner,version,digest,graph) VALUES (?,?,?,?)",
+                """INSERT INTO ads_versions(owner,version,digest,graph) VALUES (?,?,?,?)
+                   ON CONFLICT(owner,version) DO UPDATE SET graph=excluded.graph
+                   WHERE excluded.digest=ads_versions.digest""",
                 (profile.device_id, item["version"], item["digest"], json.dumps(graph)),
             )
             saved = db.execute(
@@ -102,8 +108,8 @@ def sync(root: Path, *, revision: int | None = None) -> dict:
         default = entries[0][0]["version"] if entries else None
         db.execute(
             """INSERT INTO ads_catalog VALUES(?,?,?,?)
-               ON CONFLICT(owner) DO UPDATE SET revision=excluded.revision, version=excluded.version
-               , role=excluded.role
+               ON CONFLICT(owner) DO UPDATE SET revision=excluded.revision,
+               version=excluded.version, role=excluded.role
                WHERE excluded.revision >= ads_catalog.revision""",
             (profile.device_id, data["revision"], default, data["role"]),
         )
@@ -130,5 +136,8 @@ def definition(root: Path, profile: Profile, version: str, digest: str = "") -> 
     if not row and not digest:
         raise ClientError("缺少已发布的工作流，请重新同步。")
     item = {"workflow_id": WORKFLOW_ID, "version": version, "digest": digest or row["digest"]}
-    graph = _validate(item, json.loads(row["graph"])) if row else _fetch(profile, item)
+    try:
+        graph = _validate(item, json.loads(row["graph"])) if row else _fetch(profile, item)
+    except (TypeError, ValueError):
+        raise ClientError("本机工作流已损坏，请同步后重试。") from None
     return version, item["digest"], graph

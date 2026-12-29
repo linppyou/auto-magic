@@ -407,6 +407,32 @@ def load_sheet_bytes(data: bytes, *, directory: Path | None = None) -> list[AdsR
         raise ClientError("无法读取 Excel 文件，请核对工作簿格式。") from None
 
 
+def editor_row(data: bytes, number: int, attachments: dict) -> AdsRequest:
+    """Read exactly the selected draft row. Browser filenames confer no local filesystem access."""
+    if len(data) > sheets.MAX_BYTES or type(number) is not int or not 1 <= number <= sheets.MAX_JOBS:
+        raise ClientError("请选择 2 MiB 以内的工作簿和有效的任务序号。")
+    try:
+        row = next(
+            (item for index, (_, item) in enumerate(_sheet_rows(data), 1) if index == number), None
+        )
+        if row is None:
+            raise ClientError("未找到所选序号的任务。")
+        identity = row.get("params", {}).get("identity", {})
+        for side in ("front", "back"):
+            expected = identity.get(side)
+            if not expected:
+                continue
+            file = attachments.get(side)
+            if not file or file.get("name") != PureWindowsPath(expected).name:
+                raise ClientError(f"请手动选择与表格中{IDENTITY[side]}文件名匹配的图片。")
+            identity[side] = {"mimeType": file["mimeType"], "data": file["data"]}
+        return parse_request(row)
+    except ClientError:
+        raise
+    except Exception:
+        raise ClientError("无法读取 Excel 任务，请核对所选行。") from None
+
+
 def _unique_keys(pairs):
     obj = {}
     for key, value in pairs:

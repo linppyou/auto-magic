@@ -93,7 +93,9 @@ function panel() {
     '<label>一次性付款金额（USD）<input name="amount" inputmode="decimal"></label></div></details></section></section>' +
     '<section id="am-json" hidden><label>任务 JSON<textarea name="json" spellcheck="false"></textarea></label></section>' +
     '<section id="am-excel" class="grid" hidden><label>工作簿<input name="excel" type="file" accept=".xlsx"></label>' +
-    '<label>任务序号（从 1 开始）<input name="row" type="number" min="1" max="1000" value="1"></label></section>' +
+    '<label>任务序号（从 1 开始）<input name="row" type="number" min="1" max="1000" value="1"></label>' +
+    control('excel', ['front', '正面或护照（表格有附件时）', 'file']) +
+    control('excel', ['back', '背面（表格有附件时）', 'file']) + '</section>' +
     '<div role="status">正在检查本机管理员权限…</div><div class="row">' +
     '<button type="button" id="am-export" disabled>导出发布文件</button><button type="submit" disabled>在当前环境运行</button>' +
     '</div></form>';
@@ -208,6 +210,15 @@ export function runAdsDraft(workflow) {
       if (job.source === 'excel') {
         job.excel = await encodeFile(data.get('excel'), 2 * 1024 * 1024);
         job.row = Number(data.get('row'));
+        job.attachments = {};
+        for (const side of ['front', 'back']) {
+          const file = data.get('excel.' + side);
+          if (file?.size) {
+            job.attachments[side] = {
+              name: file.name, mimeType: file.type, data: await encodeFile(file, 8 * 1024 * 1024),
+            };
+          }
+        }
       }
       port.postMessage(job);
       status.textContent = '正在校验任务…';

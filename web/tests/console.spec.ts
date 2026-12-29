@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 
 const device = {
   device_id: '3aac7c08-29dd-4a82-9828-e8f8e8e2ebc6', alias: '办公室电脑', member: '小林',
@@ -14,6 +15,54 @@ const devices = [
 ]
 
 function list(items: unknown[]) { return { items, total: items.length, page: 1, page_size: 20 } }
+test('管理员发布开户工作流与切换默认版本，成员只能使用', async ({ page }) => {
+  await mockAuth(page, 'admin')
+  await page.route('**/api/v1/dashboard/devices**', route => route.fulfill({ json: list([]) }))
+  const definition = JSON.parse(await readFile('../deploy/automa/extension/ads-onboarding.automa.json', 'utf8'))
+  definition.globalData = 'local input'
+  const version = { workflow_id: 'ads-onboarding', version: '1.0.0', digest: 'b'.repeat(64),
+    published_at: new Date().toISOString(), published_by: 'xiaolin' }
+  const versions = [version]
+  let active = version.version
+  let revision = 1
+  await page.route('**/api/v1/admin/workflows**', async route => {
+    const req = route.request()
+    if (req.method() === 'GET') return route.fulfill({ json: {
+      ...list(versions), current_version: active, revision,
+    } })
+    const input = req.postDataJSON()
+    expect(req.headers()['x-csrf-token']).toBe('csrf-test')
+    expect(input.expected_revision).toBe(revision)
+    if (req.url().endsWith('/publish')) {
+      expect(input.graph.nodes.map((n: { label: string }) => n.label)).toHaveLength(7)
+      expect(JSON.stringify(input)).not.toContain('local input')
+      expect(JSON.stringify(input)).not.toContain('description')
+      active = input.version
+      versions.unshift({ ...version, version: active })
+    } else {
+      expect(req.url()).toContain('/ads-onboarding/1.0.0/activate')
+      active = '1.0.0'
+    }
+    revision += 1
+    return route.fulfill({ json: { revision } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '工作流', exact: true }).click()
+  await page.getByRole('button', { name: '发布工作流' }).click()
+  await page.getByPlaceholder('例如 1.0.0').fill('1.0.1')
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'ads-onboarding.automa.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(definition)),
+  })
+  await page.getByRole('button', { name: '发布给所有成员' }).click()
+  await expect(page.getByText('当前版本 1.0.1')).toBeVisible()
+  await page.getByRole('button', { name: '设为默认' }).click()
+  await page.getByRole('button', { name: '确认切换' }).click()
+  await expect(page.getByText('当前版本 1.0.0')).toBeVisible()
+  await mockAuth(page, 'member')
+  await page.reload()
+  await expect(page.getByRole('button', { name: '设备列表' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '工作流', exact: true })).toHaveCount(0)
+})
 async function mockAuth(page: Page, role: 'admin' | 'member', signedIn = true) {
   await page.route('**/api/v1/dashboard/presence', route => route.fulfill({ status: 204 }))
   const user = { username: 'xiaolin', role, csrf_token: 'csrf-test' }

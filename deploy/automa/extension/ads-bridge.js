@@ -7,8 +7,10 @@
   const editorUrl = api.getURL('newtab.html');
   let tabId;
   let adminUntil = 0;
+  let editorTab;
   let environment;
   let connection;
+  let connectionId;
   let pending;
 
   function message(request, frameId = 0) {
@@ -21,16 +23,56 @@
     return main && { url: new URL(main.url), documentId: main.documentId, frames };
   }
 
-  async function openGmail(email) {
+  async function ensureMailbox(email, allowSettings) {
     const gmail = new URL('/mail/u/' + encodeURIComponent(email) + '/', 'https://mail.google.com');
-    gmail.searchParams.set('hl', 'en');
     tabId = (await chrome.tabs.create({ url: gmail.href })).id;
+    const deadline = Date.now() + 45000;
+    let account;
+    let openedSettings = false;
+    let saved = false;
+    while (Date.now() < deadline) {
+      await wait(400);
+      const doc = await documentInfo().catch(() => null);
+      if (doc?.url.origin === 'https://accounts.google.com') return 'sign-in';
+      if (!doc || doc.url.origin !== gmail.origin || !/^\/mail\/(?:u\/\d+\/)?$/.test(doc.url.pathname)) continue;
+      if (account && account !== doc.url.pathname) return 'identity-mismatch';
+      account = doc.url.pathname;
+      const probe = { type: 'auto-magic:gmail-display-language', email, account };
+      const state = await message({ ...probe, action: 'read' }).catch(() => null);
+      if (!state) continue;
+      if (state.mismatch) return 'identity-mismatch';
+      if (!openedSettings && !saved && /^en(?:[-_]|$)/i.test(state.language)) return null;
+      if (!openedSettings) {
+        await chrome.tabs.update(tabId, { url: gmail.origin + account + '#settings/general' });
+        openedSettings = true;
+        continue;
+      }
+      if (!state.settings || !state.selected) continue;
+      if (/^en(?:[-_]|$)/i.test(state.selected)) {
+        await chrome.tabs.update(tabId, { url: gmail.origin + account + '#inbox' });
+        return null;
+      }
+      if (!allowSettings) return 'language-authorization';
+      if (saved) return 'language-unconfirmed';
+      const response = await message({ ...probe, action: 'save' }).catch(() => null);
+      if (response?.mismatch || response?.status === 'unavailable') return 'language-unconfirmed';
+      saved = true;
+      await wait(1000);
+      await chrome.tabs.reload(tabId);
+      openedSettings = false;
+    }
+    return 'gmail-entry';
+  }
+
+  async function openGmail(email, allowSettings) {
+    const failure = await ensureMailbox(email, allowSettings);
+    if (failure) return { error: failure };
     const deadline = Date.now() + 25000;
     let opened = false;
     while (Date.now() < deadline) {
       await wait(400);
       const doc = await documentInfo().catch(() => null);
-      if (!doc || doc.url.origin !== gmail.origin) continue;
+      if (!doc || doc.url.origin !== 'https://mail.google.com') continue;
       const account = doc.url.pathname;
       if (!opened) {
         const reply = await message({ type: 'auto-magic:google-apps-menu', account, email }).catch(() => null);
@@ -68,7 +110,10 @@
     return { error: 'gmail-entry' };
   }
 
-  async function start({ mode, email, tab }) {
+  async function start({ mode, email, tab, allowSettings }) {
+    if (!editorTab) {
+      await chrome.storage.session.set({ adsManaged: true, adsEditor: false });
+    }
     // An ID from another browser session cannot be reused. The executor only
     // supplies it after verifying the same HubStudio process and instance.
     if (Number.isInteger(tab) && tab > 0) {
@@ -78,25 +123,86 @@
         return { ok: true, tab: tabId };
       }
     }
-    if (mode === 'create') return openGmail(email);
+    if (mode === 'create') return openGmail(email, allowSettings);
     const target = new URL('/aw/overview', ads);
-    target.searchParams.set('hl', 'en');
+    if (mode === 'check') target.searchParams.set('hl', 'en');
     if (email) target.searchParams.set('authuser', email);
     tabId = (await chrome.tabs.create({ url: target.href })).id;
     return { ok: true, tab: tabId };
   }
 
+  function routedUrl(from, path) {
+    const next = new URL(path, ads);
+    for (const key of ['authuser', 'euid', 'ocid', '__u', 'uscid']) {
+      if (from.searchParams.has(key)) next.searchParams.set(key, from.searchParams.get(key));
+    }
+    return next;
+  }
+
+  async function ensureAdsEnglish(source, target) {
+    const url = routedUrl(source, '/aw/preferences');
+    const account = Object.fromEntries(['ocid','euid','authuser']
+      .filter(key => url.searchParams.has(key)).map(key => [key, url.searchParams.get(key)]));
+    const probe = { type: 'auto-magic:ads-display-language', target, account };
+    await chrome.tabs.update(tabId, { url: url.href });
+    const deadline = Date.now() + 35000;
+    let savedDocument;
+    while (Date.now() < deadline) {
+      await wait(450);
+      const doc = await documentInfo().catch(() => null);
+      if (!doc || doc.url.origin !== ads || doc.url.pathname !== url.pathname) continue;
+      const state = await message({ ...probe, action: 'read' }).catch(() => null);
+      if (!state || doc.documentId === savedDocument) continue;
+      if (savedDocument ? state.englishUS : state.english) return { ok: true };
+      if (savedDocument) break;
+      savedDocument = doc.documentId;
+      const result = await message({ ...probe, action: 'save', allowAutomaticNumberFormat: true }).catch(() => null);
+      if (result && !['already-english', 'submitted'].includes(result.status)) break;
+      await wait(1500);
+      await chrome.tabs.reload(tabId);
+    }
+    return { error: 'language-unconfirmed' };
+  }
+
+  async function framedStep(doc, command) {
+    const request = command.request;
+    const { email, cid } = request.params;
+    const probe = await chrome.tabs.sendMessage(tabId, {
+      type: 'auto-magic:ads-signup', action: 'read', mode: 'check',
+      params: { email, cid }, frameProbe: true,
+    }, { documentId: doc.documentId });
+    const { frameUrl, identity, error } = probe || {};
+    if (error) return { stage: 'manual', error };
+    if (!frameUrl) return null;
+    const candidates = doc.frames.filter(f => f.parentFrameId === 0
+      && f.documentId && f.url === frameUrl && f.parentDocumentId === doc.documentId);
+    if (candidates.length !== 1) return { stage: 'manual', error: 'payment-frame' };
+    const paymentDocument = candidates[0].documentId;
+    if (request.action !== 'read' && command.paymentDocument !== paymentDocument) {
+      return command.paymentDocument ? { error: 'page-changed' } : null;
+    }
+    const state = await chrome.tabs.sendMessage(tabId, {
+      ...request, type: 'auto-magic:ads-signup-frame', params: { billing: request.params.billing },
+    }, { documentId: paymentDocument }).catch(() => null);
+    if (!state || state.error === 'unsupported-frame') {
+      return command.paymentDocument ? { error: 'payment-frame' } : null;
+    }
+    return { ...state, identity, account: 'signup', billing: 'required',
+      documentId: doc.documentId, paymentDocument };
+  }
+
   // Only the editor tab can send a draft to the authenticated local editor session.
   api.onConnect.addListener(port => {
-    if (port.name !== 'ads-draft' || port.sender?.id !== api.id
+    if (port.name !== 'ads-draft' || port.sender?.id !== api.id || port.sender?.tab?.id !== editorTab
         || port.sender?.url?.split(/[?#]/)[0] !== editorUrl || Date.now() >= adminUntil) return;
     if (connection) {
       port.postMessage({ error: '已有调试任务，请先结束当前任务。' });
       return;
     }
     connection = port;
+    connectionId = crypto.randomUUID();
     port.onDisconnect.addListener(() => {
-      if (connection === port) { connection = null; pending = null; }
+      if (connection === port) { connection = null; connectionId = null; pending = null; }
     });
     port.onMessage.addListener(value => {
       if (connection === port && !pending && Date.now() < adminUntil) pending = value;
@@ -108,6 +214,7 @@
     adminUntil = Date.now() + 45000;
     if (command.op === 'admin') {
       environment = command.environment;
+      await chrome.storage.session.set({ adsManaged: true, adsEditor: true });
       const template = await (await fetch(api.getURL('ads-onboarding.automa.json'))).json();
       const id = 'auto-magic-ads-signup';
       const { workflows = [] } = await chrome.storage.local.get('workflows');
@@ -120,27 +227,37 @@
       const current = await chrome.tabs.query({ url: editorUrl });
       if (current.length) {
         await chrome.windows.update(current[0].windowId, { focused: true });
-        return { editor: current[0].id };
+        editorTab = current[0].id;
+        return { editor: editorTab };
       }
       const dashboard = await chrome.windows.create({
         url: editorUrl + '#/workflows/' + id, type: 'popup', focused: true,
         width: 1060, height: 800,
       });
-      return { editor: dashboard.tabs[0].id };
+      editorTab = dashboard.tabs[0].id;
+      return { editor: editorTab };
     }
     if (command.op === 'take') {
       try { await chrome.tabs.get(command.editor); } catch { return { closed: true }; }
       const job = pending;
       pending = null;
-      return { job };
+      return { job, connectionId };
     }
     if (command.op === 'notify') {
+      if (command.connectionId && command.connectionId !== connectionId) return { connected: false };
       if (command.value) connection?.postMessage(command.value);
       return { connected: !!connection };
     }
   }
 
   globalThis.autoMagicAds = async command => {
+    if (command.op === 'end-editor') {
+      adminUntil = 0;
+      pending = null;
+      connection?.disconnect();
+      await chrome.storage.session.set({ adsEditor: false });
+      return { ok: true };
+    }
     if (['admin','take','notify'].includes(command.op)) return editor(command);
     if (command.op === 'start') return start(command);
     if (!tabId) return { error: 'missing-tab' };
@@ -154,28 +271,63 @@
       if (url.origin !== ads || documentId !== command.documentId || !/^\/aw\/(?:overview|accountoverview|campaigns)\/?$/.test(url.pathname)) {
         return { error: 'page-changed' };
       }
-      const next = new URL('/aw/policy/account', ads);
-      for (const key of ['authuser', 'euid', 'ocid', '__u', 'uscid']) {
-        if (url.searchParams.has(key)) next.searchParams.set(key, url.searchParams.get(key));
+      if (command.ensureEnglish) {
+        const result = await ensureAdsEnglish(url, command.target);
+        if (!result.ok) return result;
       }
+      const next = routedUrl(url, '/aw/policy/account');
       next.searchParams.set('hl','en');
       await chrome.tabs.update(tabId, { url: next.href });
       return { ok: true };
     }
     if (command.op === 'refresh') {
-      if (documentId !== command.documentId || url.origin !== ads || url.pathname !== '/aw/policy/account') {
+      if (documentId !== command.documentId || url.origin !== ads) {
         return { error: 'page-changed' };
       }
-      await chrome.tabs.reload(tabId);
-      return { ok: true };
+      const state = await chrome.tabs.sendMessage(tabId,
+        { type: 'auto-magic:ads-signup', mode: 'check', action: 'read', params: command.target },
+        { documentId }).catch(() => null);
+      if (!state || state.error) return { error: 'page-changed' };
+      if (/^\/aw\/policy\/account\/?$/.test(url.pathname)) {
+        await chrome.tabs.reload(tabId);
+        return { ok: true, reload: true };
+      }
+      if (state.stage === 'reviewing' && state.identity?.cid && /^\/aw\/signup\//.test(url.pathname)) {
+        const policy = routedUrl(url, '/aw/policy/account');
+        policy.searchParams.set('hl', 'en');
+        await chrome.tabs.update(tabId, { url: policy.href });
+        return { ok: true };
+      }
+      return { error: 'page-changed' };
     }
     if (command.op !== 'page') throw Error('Unsupported command');
     const request = command.request;
-    if (request.action === 'advance' && documentId !== command.documentId) return { error: 'page-changed' };
+    if (request.mode !== 'check' && request.action === 'read' && url.origin === ads
+        && /^\/aw\/signup\//.test(url.pathname) && url.searchParams.get('hl') !== 'en'
+        && !request.params.billing && !request.params.identity) {
+      const state = await chrome.tabs.sendMessage(tabId,
+        { type: 'auto-magic:ads-signup', action: 'read', mode: 'check', params: request.params },
+        { documentId }).catch(() => null);
+      if (state?.language && !/^en(?:[-_]|$)/i.test(state.language)
+          && !['billing','payment','identity','terms','reviewing','pay'].includes(state.stage)
+          && !state.error) {
+        url.searchParams.set('hl', 'en');
+        await chrome.tabs.update(tabId, { url: url.href });
+        return { stage: 'loading' };
+      }
+    }
+    if (request.action !== 'read' && documentId !== command.documentId) return { error: 'page-changed' };
     try {
+      if (request.mode !== 'check' && url.origin === ads && /^\/aw\/signup\//.test(url.pathname)
+          && doc.frames.some(frame => frame.parentFrameId === 0
+            && /^https:\/\/(?:pay|payments)\.google\.com\//.test(frame.url))) {
+        const state = await framedStep(doc, command);
+        if (state) return state;
+      }
+      if (command.paymentDocument) return { error: 'page-changed' };
       const value = await chrome.tabs.sendMessage(tabId,
         { ...request, type: 'auto-magic:ads-signup' }, { documentId });
-      return { ...value, documentId, onPolicy: url.pathname === '/aw/policy/account' };
+      return { ...value, documentId, onPolicy: /^\/aw\/policy\/account\/?$/.test(url.pathname) };
     } catch {
       return request.action === 'read' ? { stage: 'loading' } : { error: 'page-changed' };
     }

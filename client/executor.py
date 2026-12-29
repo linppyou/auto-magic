@@ -136,13 +136,18 @@ def ads_main() -> int:
     action.add_argument("--ads-resume", metavar="TASK_ID", help="核对并接续指定任务")
     action.add_argument("--ads-template", metavar="FILE", type=Path, help="保存空白 Excel 模板")
     parser.add_argument("--environment", help="管理员调试环境 ID")
+    parser.add_argument("--ads-supplement", type=Path, help="接续时重新提供完整的任务文件")
     args = parser.parse_args()
+    if args.ads_supplement and not args.ads_resume:
+        parser.error("请配合 --ads-resume 使用补充资料。")
     root = storage.client_dir()
     try:
         if args.ads_template:
             write_template(args.ads_template)
             return 0
-        if args.ads_editor and not (args.environment and args.environment.isascii() and args.environment.isdigit()):
+        if args.ads_editor and not (
+            args.environment and args.environment.isascii() and args.environment.isdigit()
+        ):
             parser.error("请通过 --environment 指定管理员调试环境。")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with FileLock(root / "app.lock", timeout=0):
@@ -154,17 +159,24 @@ def ads_main() -> int:
                 ads.open_editor(root, args.environment, ready=lambda msg: print(msg, flush=True))
                 return 0
             if args.ads_resume:
-                results = [ads.resume(root, args.ads_resume)]
+                results = [ads.resume(root, args.ads_resume, supplement=args.ads_supplement)]
             else:
-                tasks = (parse_json_tasks(sys.stdin.read(24 * 1024 * 1024 + 1))
-                         if args.ads == "-" else load_tasks(Path(args.ads)))
+                tasks = (
+                    parse_json_tasks(sys.stdin.read(24 * 1024 * 1024 + 1))
+                    if args.ads == "-"
+                    else load_tasks(Path(args.ads))
+                )
                 ads_catalog.sync(root)
-                results = ads.run_batch(root, tasks, lambda _: None, lambda: False, limit=journal.get_limit(root))
+                results = ads.run_batch(
+                    root, tasks, lambda _: None, lambda: False, limit=journal.get_limit(root)
+                )
             for result in results:
                 ads.output(result)
             if not args.ads_resume and len(results) < len(tasks):
                 raise ClientError("已有环境需要保留现场，部分后续任务尚未执行。")
-            return int(any(row["status"] not in {"completed", "verified", "reviewing"} for row in results))
+            return int(
+                any(row["status"] not in {"completed", "verified", "reviewing"} for row in results)
+            )
     except ClientError as exc:
         print(str(exc), file=sys.stderr)
     except Timeout:

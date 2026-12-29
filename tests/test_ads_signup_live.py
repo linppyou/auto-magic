@@ -2,6 +2,7 @@
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
@@ -92,13 +93,22 @@ def chromium(tmp_path):
     with (
         sync_playwright() as pw,
         pw.chromium.launch_persistent_context(
-            str(user_dir), channel="chromium", headless=True, viewport={"width": 1280, "height": 840},
-            args=["--remote-debugging-port=0", "--host-resolver-rules=MAP * ~NOTFOUND",
-                  f"--load-extension={extension}", f"--disable-extensions-except={extension}"],
+            str(user_dir),
+            channel="chromium",
+            headless=True,
+            viewport={"width": 1280, "height": 840},
+            args=[
+                "--remote-debugging-port=0",
+                "--host-resolver-rules=MAP * ~NOTFOUND",
+                f"--load-extension={extension}",
+                f"--disable-extensions-except={extension}",
+            ],
         ) as context,
     ):
         port = int((user_dir / "DevToolsActivePort").read_text().splitlines()[0])
-        context.route("https://ads.google.com/**", lambda route: route.fulfill(content_type="text/html", body=SITE))
+        context.route(
+            "https://ads.google.com/**", lambda route: route.fulfill(content_type="text/html", body=SITE)
+        )
         with closing(Bridge(port, lambda: None)) as bridge:
             yield context, bridge
 
@@ -122,27 +132,65 @@ def test_complete_mock_signup_chromium(chromium, device):
     context, bridge = chromium
     page, tab = prepared_tab(context)
     data = request(
-        "create", ["settings", "save_payment", "submit_billing", "terms", "submit_identity"],
+        "create",
+        ["settings", "save_payment", "submit_billing", "terms", "submit_identity"],
         website_url="test.com",
-        billing={"name": "Sample User", "zip": "90210", "card_number": "0000000000000000",
-                 "expiry": "12/35", "cvv": "000"},
-        identity={"eu_political": False, "document_type": "passport",
-                  "front": {"mimeType": "image/png",
-                            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFAwIAAOduhQAAAABJRU5ErkJggg=="}},
+        billing={
+            "name": "Sample User",
+            "zip": "90210",
+            "card_number": "0000000000000000",
+            "expiry": "12/35",
+            "cvv": "000",
+        },
+        identity={
+            "eu_political": False,
+            "document_type": "passport",
+            "front": {
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFAwIAAOduhQAAAABJRU5ErkJggg==",
+            },
+        },
     )
     checkpoint = Checkpoint(device.root, device.profile.device_id, data, "1.2.3", device.graph, False)
     checkpoint.state["tab"] = tab
     checkpoint.begin()
     seen = set()
-    flow = Flow(checkpoint, bridge, lambda step, msg: seen.add(step), lambda: False,
-                sleep=lambda n: page.wait_for_timeout(min(n * 1000, 20)))
+    now = [1000.0]
+
+    def tick(seconds):
+        now[0] += seconds
+        page.wait_for_timeout(5)
+
+    flow = Flow(
+        checkpoint,
+        bridge,
+        lambda step, msg: seen.add(step),
+        lambda: False,
+        clock=lambda: now[0],
+        sleep=tick,
+    )
     status, _ = flow.run()
     assert status == "verified"
-    assert seen == {"ads_target", "ads_business", "ads_settings", "ads_billing", "ads_verification", "ads_review"}
+    assert seen == {
+        "ads_target",
+        "ads_business",
+        "ads_settings",
+        "ads_billing",
+        "ads_verification",
+        "ads_review",
+    }
     assert page.evaluate("steps.length") == 14
     assert page.evaluate("steps.every(([key,ok])=>ok)")
-    assert checkpoint.state["used"] == ["settings", "billing.profile", "payment.card", "terms", "billing.submit",
-                                         "identity.eu", "identity.front", "identity.document"]
+    assert checkpoint.state["used"] == [
+        "settings",
+        "billing.profile",
+        "payment.card",
+        "terms",
+        "billing.submit",
+        "identity.eu",
+        "identity.front",
+        "identity.document",
+    ]
     assert not checkpoint.state.get("pending")
 
 
@@ -191,9 +239,112 @@ def test_only_check_and_recheck_identity_before_action(chromium):
     for mode, expected in [("check", "read-only"), ("create", "identity-mismatch")]:
         if mode == "create":
             page.locator(".email").evaluate("el => el.textContent='different@example.test'")
-        result = bridge.send("page", documentId=read["documentId"], request={
-            "action": "advance", "mode": mode, "expectedStage": "business",
-            "params": {**TARGET, "website_url": "test.com"},
-        })
+        result = bridge.send(
+            "page",
+            documentId=read["documentId"],
+            request={
+                "action": "advance",
+                "mode": mode,
+                "expectedStage": "business",
+                "params": {**TARGET, "website_url": "test.com"},
+            },
+        )
         assert result["error"] == expected
         assert page.locator("main input").input_value() == ""
+
+
+def test_framed_payment_requires_bound_parent_and_single_grant(chromium):
+    context, bridge = chromium
+    frame_url = "https://payments.google.com/payments/test/form"
+    context.route(
+        frame_url,
+        lambda route: route.fulfill(
+            content_type="text/html",
+            body="""
+        <input aria-label="Card number"><input aria-label="MM/YY"><input aria-label="CVC">
+        <button onclick="document.body.dataset.saved = 'yes'">Save</button>""",
+        ),
+    )
+    page, tab = prepared_tab(context)
+    page.evaluate(
+        """url => {
+      const frame = document.createElement('iframe')
+      frame.src = url
+      document.querySelector('main').replaceChildren(frame)
+    }""",
+        frame_url,
+    )
+    form = page.frame_locator("iframe")
+    form.get_by_role("button", name="Save").wait_for()
+    bridge.send("start", mode="resume", tab=tab)
+    base = {
+        "mode": "resume",
+        "params": {
+            **TARGET,
+            "billing": {
+                "card_number": "0000000000000000",
+                "expiry": "12/35",
+                "cvv": "000",
+            },
+        },
+    }
+    for _ in range(3):
+        state = bridge.send("page", request={**base, "action": "read"})
+        assert state.get("stage") == "payment" and not state.get("required"), state
+        assert bridge.send(
+            "page",
+            paymentDocument=state["paymentDocument"],
+            documentId=state["documentId"],
+            request={**base, "action": "advance", "expectedStage": "payment"},
+        )["changed"]
+    state = bridge.send("page", request={**base, "action": "read"})
+    assert state["required"] == "save_payment"
+    args = dict(documentId=state["documentId"], paymentDocument=state["paymentDocument"])
+    action = {**base, "action": "advance", "expectedStage": "payment"}
+    assert bridge.send("page", **args, request=action)["error"] == "authorization-required"
+    action.update(permit="save_payment", actionId="payment.card")
+    page.locator(".email").evaluate("e => e.textContent = 'other@example.test'")
+    assert bridge.send("page", **args, request=action)["error"] == "identity-mismatch"
+    assert not form.locator("body").get_attribute("data-saved")
+    page.locator(".email").evaluate("e => e.textContent = 'member@example.test'")
+    assert bridge.send("page", **args, request=action)["changed"]
+    assert form.locator("body").get_attribute("data-saved") == "yes"
+    assert bridge.send("page", **args, request=action)["error"] == "already-submitted"
+
+
+def test_signup_starts_in_gmail_and_tracks_the_new_ads_tab(chromium):
+    context, bridge = chromium
+    gmail = """<html lang="en-US"><body>
+        <a aria-label="Google Account (member@example.test)" href="#">Profile</a>
+        <button aria-label="Google apps" onclick="document.querySelector('iframe').hidden=false">Apps</button>
+        <iframe hidden src="https://ogs.google.com/u/0/widget/app"></iframe></body></html>"""
+    tile = '<a href="https://ads.google.com/aw/signup/aboutyourbusiness" target="_blank">Google Ads</a>'
+    context.route(
+        "https://mail.google.com/**", lambda r: r.fulfill(content_type="text/html", body=gmail)
+    )
+    context.route("https://ogs.google.com/**", lambda r: r.fulfill(content_type="text/html", body=tile))
+    host = context.pages[0]
+    # Tabs started through chrome.tabs.create can skip Playwright routing for
+    # their very first request. DNS is disabled, so direct these to the fixture.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        opening = pool.submit(bridge.send, "start", mode="create", email=TARGET["email"])
+        mail = None
+        for _ in range(180):
+            host.wait_for_timeout(100)
+            for page in context.pages:
+                if page.url == "chrome-error://chromewebdata/":
+                    if mail is None:
+                        mail = page
+                        page.goto("https://mail.google.com/mail/u/0/")
+                    elif page is not mail:
+                        page.goto("https://ads.google.com/aw/signup/aboutyourbusiness")
+                elif page.url.startswith("https://mail.google.com/") and mail is None:
+                    mail = page
+                    page.goto("https://mail.google.com/mail/u/0/")
+            if opening.done():
+                break
+        assert opening.result().get("ok")
+    host.wait_for_timeout(300)
+    status = bridge.send("page", request={"action": "read", "mode": "check", "params": TARGET})
+    assert status["stage"] == "business"
+    assert status["identity"] == TARGET

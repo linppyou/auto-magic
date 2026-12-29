@@ -233,6 +233,37 @@ function payment(root, params) {
   return field || click(button(root, /^(?:Save|保存)$/i), 'save_payment', 'payment.card');
 }
 
+function paymentFrame(root) {
+  const frames = all(root, 'iframe[src]').filter(el => {
+    const url = new URL(el.src);
+    return ['https://pay.google.com', 'https://payments.google.com'].includes(url.origin)
+      && !url.username && !url.password;
+  });
+  return one(frames)?.src;
+}
+
+// A framed payment form has no authority to select a customer. The bridge
+// binds it to the visible frame of a separately verified Ads signup document.
+function observePaymentFrame(request) {
+  if (window === window.top || location.ancestorOrigins?.length !== 1
+      || location.ancestorOrigins[0] !== 'https://ads.google.com'
+      || !['https://pay.google.com', 'https://payments.google.com'].includes(location.origin)
+      || request.mode === 'check') return blocked('unsupported-frame');
+  const root = activeRoot();
+  if (!root) return blocked('ambiguous-dialog');
+  if (/verify your payment|verification code|one.time (?:code|password)|3d secure|验证码/i.test(title(root))) {
+    return {stage: 'manual', error: 'manual'};
+  }
+  if (matches(root, 'input', paymentFields[0][1]).length === 1) {
+    return {stage: 'payment', ...payment(root, request.params)};
+  }
+  if (/Create a payments profile|创建付款资料/i.test(title(root))
+      && button(root, /^(?:Create|创建)$/i) && matches(root, FIELD, billingFields[0][1]).length === 1) {
+    return {stage: 'billing', ...billing(root, request.params)};
+  }
+  return blocked('unsupported-frame');
+}
+
 function verification(root) {
   const start = matches(root, BUTTON,
     /^Start task(?:\s*[:：]|\s+for\s+).*(?:EU political|organization|pays for|SSN|Social Security|identity|payment method)/i);
@@ -372,6 +403,22 @@ function startSignup(root) {
   return advance(() => location.assign(target));
 }
 
+// The chooser can list several unrelated customers. Only follow an exact
+// customer navigation link. Recheck the active account after navigation.
+function accountDestination(params) {
+  const cid = clean(params?.cid).replaceAll('-', '');
+  if (!/^\d{10}$/.test(cid)) return null;
+  const links = all(document, 'a[href]').filter(link => {
+    const ids = clean(title(link) + ' ' + link.getAttribute('aria-label')).match(/\b\d{3}-\d{3}-\d{4}\b/g);
+    if (!ids?.length || !ids.every(value => value.replaceAll('-', '') === cid)) return false;
+    const url = new URL(link.href);
+    return url.origin === 'https://ads.google.com' && WORKSPACE_PATH.test(url.pathname)
+      && !url.username && !url.password && !url.hash
+      && [...url.searchParams.keys()].every(key => ['ocid', 'euid', 'authuser', 'uscid', '__u', 'hl'].includes(key));
+  });
+  return one(links)?.href;
+}
+
 function nextAction(stage, root, params) {
   switch (stage) {
     case 'landing': return startSignup(root);
@@ -411,6 +458,11 @@ function observedPage(request) {
   const signup = SIGNUP_PATH.test(url.pathname);
   const policy = POLICY_PATH.test(url.pathname);
   const params = request.params ?? {};
+  if (url.pathname === '/nav/selectaccount') {
+    return accountDestination(params)
+      ? { stage: 'accounts' }
+      : { stage: 'accounts', error: 'identity-ambiguous' };
+  }
   const account = currentAccount(params, signup);
   if (landing) {
     if (account.error && account.error !== 'identity-missing') return { stage: 'landing', ...account };
@@ -419,8 +471,12 @@ function observedPage(request) {
     return { ...state, ...startSignup(root) };
   }
   const stage = WORKSPACE_PATH.test(url.pathname) ? 'workspace' : classify(root, signup, policy);
-  const state = { stage, ...account };
+  const state = { stage, language: document.documentElement.lang, ...account };
   if (account.error) return state;
+  if (signup && request.frameProbe) {
+    state.frameUrl = paymentFrame(root);
+    return state;
+  }
   if (policy || stage === 'workspace') state.account = 'existing';
   else if (stage === 'created') state.account = 'created';
   else if (signup) state.account = 'signup';
@@ -448,10 +504,17 @@ function blockedAction(request, plan) {
 }
 
 export async function handleSignup(request) {
+  if (request?.action === 'select-account' && window.top === window
+      && location.origin === 'https://ads.google.com' && location.pathname === '/nav/selectaccount') {
+    const destination = accountDestination(request.params);
+    if (!destination) return { error: 'identity-ambiguous' };
+    location.assign(destination);
+    return { changed: true };
+  }
   if (!['create', 'resume', 'check'].includes(request?.mode) || !['read', 'advance'].includes(request.action)) {
     return { stage: 'unknown', identity: {}, error: 'invalid-request' };
   }
-  let plan = observedPage(request);
+  let plan = request.type === TYPE + '-frame' ? observePaymentFrame(request) : observedPage(request);
   if (request.action === 'read') {
     const { run, ...publicState } = plan;
     return publicState;
@@ -467,13 +530,14 @@ export async function handleSignup(request) {
       if (guard) return { stage: plan.stage, error: guard };
     }
   }
+  if (plan.acceptsTerms && request.termsAllowed !== true) return {stage:plan.stage, error:'authorization-required'};
   if (plan.required) actionsUsed.add(plan.actionId);
   plan.run();
   return { stage: plan.stage, changed: true };
 }
 
 chrome.runtime.onMessage.addListener((request, sender, respond) => {
-  if (request?.type !== TYPE || sender.id !== chrome.runtime.id
+  if (![TYPE, TYPE + '-frame'].includes(request?.type) || sender.id !== chrome.runtime.id
       || sender.url !== chrome.runtime.getURL('auto-magic.html')) return;
   handleSignup(request).then(respond, () => respond({ stage: 'unknown', error: 'page-unavailable', identity: {} }));
   return true;

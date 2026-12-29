@@ -37,8 +37,19 @@ form.addEventListener('submit', async (event) => {
   }
 });
 
-document.querySelector('#editor').addEventListener('click', async (event) => {
+const editor = document.querySelector('#editor');
+async function editorAccess() {
+  const state = await chrome.storage.session.get(['adsManaged', 'adsEditor']);
+  editor.hidden = state.adsManaged && !state.adsEditor;
+  return !editor.hidden;
+}
+editorAccess();
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'session' && (changes.adsManaged || changes.adsEditor)) editorAccess();
+});
+editor.addEventListener('click', async (event) => {
   event.preventDefault();
+  if (!await editorAccess()) return;
   try {
     await chrome.runtime.sendMessage({ name: 'background--open:dashboard', data: '/workflows' });
   } catch {

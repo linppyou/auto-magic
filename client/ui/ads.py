@@ -1,4 +1,5 @@
 """Member execution and administrator entry to the local Automa editor."""
+
 from datetime import datetime
 from pathlib import Path
 from threading import Event
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLineEdit,
     QPlainTextEdit,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -50,6 +52,7 @@ def _material_field(key, title):
             if file:
                 choose.setProperty("selected", file)
                 choose.setText("已选择 · 点击更换")
+
         choose.clicked.connect(pick)
         return choose
     return input_box(password=key in {"card_number", "ssn", "cvv"})
@@ -72,6 +75,7 @@ class AdsView(QObject):
         self.window = window
         self.root = window.data_dir
         self.cancel = Event()
+        self.usage = (0, 0, None)
         self.imported = []
         self.records = []
         self.version = ""
@@ -90,26 +94,33 @@ class AdsView(QObject):
         top.addWidget(self.notice)
 
         box = card(parent)
-        self.source = _choices({"form": "表单", "sheet": "Excel / JSON 文件", "json": "粘贴 JSON"})
+        self.source = _choices({"form": "表单", "sheet": "导入文件", "json": "粘贴 JSON"})
         self.env = Choice()
         self.env.setPlaceholderText("请选择已关闭的环境")
         self.env.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.env.setMinimumContentsLength(12)
+        self.env.setMinimumContentsLength(8)
         self.mode = _choices({"check": "仅检查状态", "create": "首次开户", "resume": "接续开户"})
         form_row(box, [("任务来源", self.source), ("HubStudio 环境", self.env), ("任务模式", self.mode)])
         self.form = QWidget()
         form = QVBoxLayout(self.form)
         form.setContentsMargins(0, 0, 0, 0)
-        self.task_id = input_box("唯一业务编号", uuid4().hex)
+        self.task_id = input_box("留空自动生成")
         self.email = input_box("首次开户必填")
         self.cid = input_box("十位客户编号")
         form_row(form, [("任务编号", self.task_id), ("Google 邮箱", self.email), ("Ads CID", self.cid)])
         self.website = input_box("网站地址，例如 https://example.com/")
         form.addWidget(self.website)
         self.tabs = QTabWidget()
+        self.tabs.setStyleSheet("""
+            QTabWidget::pane { border: 1px solid #dce4ec; border-radius: 6px; top: -1px; }
+            QTabBar::tab { color: #51697e; background: #f3f6fa; padding: 8px 14px;
+                            border-bottom: 2px solid #dce4ec; }
+            QTabBar::tab:selected { color: #076b61; background: #ecf8f6; border-bottom: 2px solid #087a70; }
+        """)
         self.groups = {}
         for name, title, mapping in [
-            ("billing", "付款资料", inputs.BILLING), ("identity", "验证资料", inputs.IDENTITY)
+            ("billing", "付款资料", inputs.BILLING),
+            ("identity", "验证资料", inputs.IDENTITY),
         ]:
             page = QWidget()
             grid = QGridLayout(page)
@@ -134,8 +145,12 @@ class AdsView(QObject):
         self.grants["pay"].toggled.connect(self.amount.setEnabled)
         controls.addWidget(label("一次性付款金额（USD）"), 3, 0)
         controls.addWidget(self.amount, 3, 1)
-        controls.addWidget(label("仅勾选本次允许自动执行的动作，未授权时暂停。", "muted", True), 4, 0, 1, 2)
+        controls.addWidget(
+            label("仅勾选本次允许自动执行的动作，未授权时暂停。", "muted", True), 4, 0, 1, 2
+        )
         self.tabs.addTab(page, "本次预授权")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self._tab_changed(0)
         form.addWidget(self.tabs)
         box.addWidget(self.form)
 
@@ -150,7 +165,9 @@ class AdsView(QObject):
         box.addWidget(self.import_panel)
         self.json = QPlainTextEdit()
         self.json.setMaximumHeight(152)
-        self.json.setPlaceholderText("填写任务对象或数组，使用 task_id、environment、mode、params 和 authorization。")
+        self.json.setPlaceholderText(
+            "填写任务对象或数组，使用 task_id、environment、mode、params 和 authorization。"
+        )
         box.addWidget(self.json)
         self.run = button("执行任务", True)
         self.pause = button("暂停")
@@ -160,7 +177,9 @@ class AdsView(QObject):
 
         recent = card(parent)
         self.proceed = button("继续所选任务")
-        line(recent, label("执行记录", "title"), None, self.proceed)
+        self.supplement = button("补充资料并继续")
+        self.supplement.clicked.connect(self._supplement)
+        line(recent, label("执行记录", "title"), None, self.supplement, self.proceed)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["任务编号", "环境 ID", "模式", "步骤", "结果"])
         self.table.verticalHeader().hide()
@@ -198,6 +217,18 @@ class AdsView(QObject):
         self.json.setVisible(source == "json")
         self._buttons()
 
+    def _tab_changed(self, index):
+        for i in range(self.tabs.count()):
+            page = self.tabs.widget(i)
+            vertical = QSizePolicy.Policy.Preferred if index == i else QSizePolicy.Policy.Ignored
+            page.setSizePolicy(QSizePolicy.Policy.Preferred, vertical)
+            page.updateGeometry()
+        active = self.tabs.widget(index)
+        self.tabs.setFixedHeight(
+            active.layout().sizeHint().height() + self.tabs.tabBar().sizeHint().height() + 12
+        )
+        self.tabs.updateGeometry()
+
     def _buttons(self):
         enabled = not self._locked and not self.window._active.intersection(
             {"ads-sync", "ads-load", "ads-run", "ads-editor"}
@@ -220,11 +251,26 @@ class AdsView(QObject):
     def _selection(self):
         index = self.table.currentRow()
         selected = self.records[index] if 0 <= index < len(self.records) else None
-        self.proceed.setEnabled(bool(
-            selected and selected["status"] in RESUMABLE and not self._locked
-            and not self.window._changing_account and self.window.profile.token_ref
-        ))
-        self.proceed.setText("继续查询" if selected and selected["status"] == "reviewing" else "继续所选任务")
+        self.supplement.setVisible(
+            bool(
+                selected
+                and selected["mode"] != "check"
+                and selected["status"] in ("paused", "supplement")
+            )
+        )
+        self.supplement.setEnabled(not self._locked and not self.window._changing_account)
+        self.proceed.setEnabled(
+            bool(
+                selected
+                and selected["status"] in RESUMABLE
+                and not self._locked
+                and not self.window._changing_account
+                and self.window.profile.token_ref
+            )
+        )
+        self.proceed.setText(
+            "继续查询" if selected and selected["status"] == "reviewing" else "继续所选任务"
+        )
         if selected:
             stamp = datetime.fromisoformat(selected["updated"]).astimezone().strftime("%m-%d %H:%M")
             self.detail.setText(f"{stamp} · v{selected['version']} · {selected['message']}")
@@ -245,7 +291,7 @@ class AdsView(QObject):
         self._buttons()
 
     def _clear(self):
-        self.task_id.setText(uuid4().hex)
+        self.task_id.clear()
         for item in [self.email, self.cid, self.amount, self.website]:
             item.setText("")
         for group in self.groups.values():
@@ -299,7 +345,7 @@ class AdsView(QObject):
         self.authorized = catalog["role"] == "admin"
         self.editor.setVisible(self.authorized)
         self.version = catalog["items"][0]["version"] if catalog["items"] else ""
-        caption = "Google Ads 开户与验证 · v" + self.version if self.version else "暂无已发布版本"
+        caption = "开户与验证 · v" + self.version if self.version else "暂无已发布版本"
         self.version_label.setText(caption if self.window.profile.token_ref else "请先登录总控")
         current = self.table.currentRow()
         old = self.records[current]["task_id"] if current >= 0 and current < len(self.records) else None
@@ -307,8 +353,13 @@ class AdsView(QObject):
         self.records = records
         self.table.setRowCount(len(records))
         for i, record in enumerate(records):
-            values = [record["task_id"], record["environment"], inputs.MODES[record["mode"]],
-                      journal.STEPS[record["stage"]], journal.OUTCOMES[record["status"]]]
+            values = [
+                record["task_id"],
+                record["environment"],
+                inputs.MODES[record["mode"]],
+                journal.STEPS[record["stage"]],
+                journal.OUTCOMES[record["status"]],
+            ]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setToolTip(value)
@@ -319,7 +370,9 @@ class AdsView(QObject):
         self._buttons()
 
     def _choose(self):
-        file, _ = QFileDialog.getOpenFileName(self.window, "选择任务文件", "", "任务文件 (*.xlsx *.json)")
+        file, _ = QFileDialog.getOpenFileName(
+            self.window, "选择任务文件", "", "任务文件 (*.xlsx *.json)"
+        )
         if file:
             self.imported = []
             self.window._submit("ads-load", lambda: inputs.load_tasks(Path(file)))
@@ -327,7 +380,9 @@ class AdsView(QObject):
             self._buttons()
 
     def _template(self):
-        file, _ = QFileDialog.getSaveFileName(self.window, "保存模板", "Google Ads 任务模板.xlsx", "Excel (*.xlsx)")
+        file, _ = QFileDialog.getSaveFileName(
+            self.window, "保存模板", "Google Ads 任务模板.xlsx", "Excel (*.xlsx)"
+        )
         if file:
             self.window._submit("ads-template", lambda: inputs.write_template(Path(file)))
 
@@ -346,10 +401,17 @@ class AdsView(QObject):
             auth["actions"] = [key for key, grant in self.grants.items() if grant.isChecked()]
             if "pay" in auth["actions"]:
                 auth.update(amount=self.amount.text(), currency="USD")
-        return [inputs.parse_request({
-            "environment": self.env.currentData(), "task_id": self.task_id.text(),
-            "mode": self.mode.currentData(), "params": params, "authorization": auth,
-        })]
+        return [
+            inputs.parse_request(
+                {
+                    "environment": self.env.currentData(),
+                    "task_id": self.task_id.text() or uuid4().hex,
+                    "mode": self.mode.currentData(),
+                    "params": params,
+                    "authorization": auth,
+                }
+            )
+        ]
 
     def _launch(self, name, operation):
         self.cancel.clear()
@@ -359,6 +421,9 @@ class AdsView(QObject):
         self.window.set_account_enabled(False)
         self.window._submit(name, operation)
         self.window._sync_workflow()
+
+    def _usage(self, running, queued, reason):
+        self.usage = (running, queued, reason)
 
     def _start(self):
         try:
@@ -373,17 +438,44 @@ class AdsView(QObject):
             self.notice.setText("任务中的版本与当前工作流版本不符，请核对后再试。")
             return
         self._clear()
-        self._launch("ads-run", lambda: ads.run_batch(
-            self.root, requests, self.progress.emit, self.cancel.is_set,
-            hub=self.window.hub, limit=self.window.limit,
-        ))
+        self._launch(
+            "ads-run",
+            lambda: ads.run_batch(
+                self.root,
+                requests,
+                self.progress.emit,
+                self.cancel.is_set,
+                hub=self.window.hub,
+                limit=self.window.limit,
+                usage=self._usage,
+                monitor=self.window.monitor,
+            ),
+        )
 
-    def _continue(self):
+    def _supplement(self):
+        filename, _ = QFileDialog.getOpenFileName(
+            self.window, "选择包含本次任务全部参数和授权的文件", "", "单条任务 (*.json *.xlsx)"
+        )
+        if filename:
+            self._continue(supplement=Path(filename))
+
+    def _continue(self, *, supplement=None):
         if self.proceed.isEnabled():
             record = self.records[self.table.currentRow()]
-            self._launch("ads-run", lambda: [ads.resume(
-                self.root, record["task_id"], self.progress.emit, self.cancel.is_set, hub=self.window.hub
-            )])
+            self.usage = (1, 0, None)
+            self._launch(
+                "ads-run",
+                lambda: [
+                    ads.resume(
+                        self.root,
+                        record["task_id"],
+                        self.progress.emit,
+                        self.cancel.is_set,
+                        hub=self.window.hub,
+                        supplement=supplement,
+                    )
+                ],
+            )
 
     def _pause(self):
         self.cancel.set()
@@ -393,9 +485,12 @@ class AdsView(QObject):
     def _editor(self):
         env = self.env.currentData()
         if self.authorized and env:
-            self._launch("ads-editor", lambda: ads.open_editor(
-                self.root, env, ready=self.progress.emit, stop=self.cancel.is_set
-            ))
+            self._launch(
+                "ads-editor",
+                lambda: ads.open_editor(
+                    self.root, env, ready=self.progress.emit, stop=self.cancel.is_set
+                ),
+            )
 
     def completed(self, name, value, error):
         if name == "ads-data":
@@ -410,6 +505,7 @@ class AdsView(QObject):
         elif name == "ads-template":
             self.notice.setText(error or "已保存 Google Ads 任务模板。")
         elif name in ("ads-run", "ads-editor"):
+            self.usage = (0, 0, None)
             self.window.set_account_enabled(True)
             self.pause.hide()
             if error:
@@ -419,7 +515,10 @@ class AdsView(QObject):
             elif len(value) == 1:
                 self.notice.setText(value[0]["message"])
             else:
-                self.notice.setText(f"本轮已处理 {len(value)} 项。请在执行记录中核对各项结果。")
+                waiting = sum(item["status"] == "queued" for item in value)
+                self.notice.setText(
+                    f"本轮已处理 {len(value) - waiting} 项，待执行 {waiting} 项。请在执行记录中核对结果。"
+                )
             self.reload()
             self.window._refresh()
             self.window._send_events()

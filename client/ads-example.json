@@ -1,0 +1,31 @@
+[
+  {
+    "task_id": "example-check-001",
+    "environment": "10001",
+    "mode": "check",
+    "params": { "cid": "123-456-7890" }
+  },
+  {
+    "task_id": "example-signup-001",
+    "environment": "10002",
+    "mode": "create",
+    "params": {
+      "email": "operator@example.test",
+      "website_url": "https://example.test/",
+      "country": "US",
+      "timezone": "America/Los_Angeles",
+      "currency": "USD"
+    },
+    "authorization": { "actions": [] }
+  },
+  {
+    "task_id": "example-resume-001",
+    "environment": "10003",
+    "mode": "resume",
+    "params": {
+      "email": "operator@example.test",
+      "cid": "987-654-3210"
+    },
+    "authorization": { "actions": [] }
+  }
+]

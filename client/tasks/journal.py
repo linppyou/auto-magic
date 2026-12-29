@@ -81,13 +81,21 @@ def _insert(db, profile: Profile, environment: str, event: TaskEvent):
     _append(db, event)
 
 
-def enqueue_ads(root: Path, profile: Profile, environment: str, version: str) -> TaskEvent:
+def enqueue_ads(
+    root: Path,
+    profile: Profile,
+    environment: str,
+    version: str,
+    *,
+    batch_id: str | None = None,
+    row_number: int = 1,
+) -> TaskEvent:
     if not re.fullmatch(r"[0-9]{1,32}", environment):
         raise ClientError("请选择有效的浏览器环境。")
     event = TaskEvent(
         run_id=uuid4().hex,
-        batch_id=uuid4().hex,
-        row_number=1,
+        batch_id=batch_id or uuid4().hex,
+        row_number=row_number,
         workflow_id=WORKFLOW_ID,
         version=version,
         sequence=1,
@@ -95,7 +103,9 @@ def enqueue_ads(root: Path, profile: Profile, environment: str, version: str) ->
         step="queue",
         status="queued",
     )
-    with storage.operation(root), storage.writing(root) as db:
+    # Called with an owned browser hold. Other environments may be in the
+    # middle of their own Hub startup and holding the updater operation lock.
+    with storage.writing(root) as db:
         _insert(db, profile, environment, event)
     return event
 

@@ -47,13 +47,18 @@ def write(origin: str, value: str) -> str:
     return ref
 
 
-def forget(origin: str, ref: str) -> None:
-    if ref:
+def forget(origin: str, ref: str) -> bool:
+    if not ref:
+        return True
+    try:
+        _backend().delete_password(_service(origin), ref)
+        return True
+    except Exception:
+        # A prior cleanup can succeed before the local receipt is recorded.
         try:
-            _backend().delete_password(_service(origin), ref)
+            return _backend().get_password(_service(origin), ref) is None
         except Exception:
-            # A stale entry is unreachable after its reference has been replaced.
-            pass
+            return False
 
 
 def probe(origin: str) -> None:

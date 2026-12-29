@@ -23,6 +23,15 @@
 - GET /updates/check 返回 {release_id,metadata,changelog}，metadata 是完整签名元数据 JSON 对象。没有适用目标时三字段均 null。GET /updates/packages/{artifact_id} 返回 ZIP 原始字节。
 - POST /ingest/update-events 每次一个 JSON {device_id,release_id,policy_revision,update_id,sequence,from_version,target_version,actual_version,stage,occurred_at,error_code}。2xx 为确认，冲突 409。sequence 从 1 开始同设备同发布持续递增。stage 为 DOWNLOADING、WAITING_IDLE、INSTALLING、SUCCEEDED、FAILED、ROLLED_BACK。error_code 可空，非空时是简短大写错误码。
 
+## Google Ads 工作流目录
+
+总控使用管理员网页会话和 CSRF 令牌执行发布操作。工作流定义见 [ads_catalog.py](ads_catalog.py)。发布端校验固定的手动触发器、六个业务节点、连线和审核间隔，按规范化定义生成摘要。任务输入、附件和预授权由成员本机保管。
+
+- `GET /admin/workflows` 返回历史版本、默认版本和目录修订号。
+- `POST /admin/workflows/ads-onboarding/publish` 接收 `version`、`graph`、`expected_revision`。成功发布后新版本成为默认。
+- `POST /admin/workflows/ads-onboarding/{version}/activate` 通过 `expected_revision` 核对变更，支持回退。修订号冲突返回 409，客户端需重新核对。
+- 设备令牌通过 `GET /workflows/catalog` 获取身份、角色、修订号和默认版本。心跳返回 `workflow_revision`。通过 `GET /workflows/ads-onboarding/{version}` 按任务绑定版本取回定义，客户端校验摘要和节点后使用。
+
 ## 任务监控
 
 设备通过心跳发送 runtime，字段与校验见 [Runtime](tasks.py)。cpu_percent 为整机 CPU 使用率整数百分比，available_mb 为可用内存，两者无法采集时可为 null。max_concurrency 为用户设定的 1–32 并发上限，running、queued 分别为正在执行和排队的任务数。blocked_reason 取 cpu、memory、unavailable 或 null。
@@ -38,10 +47,10 @@
 | 字段 | 含义 |
 | --- | --- |
 | run_id、batch_id | 32 位小写十六进制任务编号和批次编号。run_id 唯一且绑定最初上报设备 |
-| row_number、workflow_id、version | 表格来源行号，从 1 开始。工作流为 registration 或 grouped，版本为 1.0.0。同一任务的来源批次、行号、工作流及版本固定 |
+| row_number、workflow_id、version | 表格任务序号，从 1 开始。registration 和 grouped 预览为 1.0.0。ads-onboarding 使用已发布的三段式版本，管理员草稿调试标为 0.0.0。同一次执行的批次、行号、工作流和版本固定 |
 | sequence、occurred_at | 单任务从 1 递增的事件序号，客户端带时区的发生时间。按序号确定先后，迟到事件可补齐历史 |
 | step | queue、resources、prepare、authorize、open、connect、execute、verify、close、finish |
-| status | 过程为 queued 或 running。finish 必须为唯一最高序号，状态为 previewed、failed、unknown 或 cancelled |
+| status | 过程为 queued 或 running。finish 为唯一最高序号，可回传 previewed、failed、unknown 或 cancelled。Ads 任务另有 completed、paused、reviewing、verified、rejected、supplement，详见 [tasks.py](tasks.py) |
 | error_code、failed_step、needs_check | 终态可附固定错误码、故障步骤和环境待检查标记，默认 null、null、false。环境未能释放可与预览核对成功同时出现 |
 
 ### 网页只读查询

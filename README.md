@@ -2,7 +2,7 @@
 
 Auto Magic 提供桌面客户端、FastAPI 服务和 Vue 总控网页。成员通过单条表单或 Excel / CSV 在本机调度获准的 Hubstudio 环境。管理员在网页上查看全队设备、资源、任务和异常步骤，普通成员只看自己名下的记录。总控不远程操纵浏览器。
 
-客户端「运行工作流」和「批量任务」共用 [Python 单任务执行器](./client/executor.py)。当前流程为两种内置表单预览，只用虚构数据，不向网站提交。任务事件不含表单、环境 ID 和调试地址。参见[批量操作](./client/README.md#批量任务)、[Mac 调试](./client/README.md#mac-单任务调试)和[总控查询](./web/README.md#使用)。
+客户端的「Google Ads」支持首次开户、接续开户和只读状态查询。管理员在 Automa 调试后通过总控手动发布，全体成员的客户端自动同步。参见[开户与验证](./client/README.md#google-ads-开户与验证)。原「运行工作流」和「批量任务」用于内置演示表单，详见[批量操作](./client/README.md#批量任务)和[Mac 调试](./client/README.md#mac-单任务调试)。
 
 [第一阶段计划与验收清单](./第一阶段实施计划.md) · [服务端与账号管理](./server/README.md) · [桌面端与 Hubstudio](./client/README.md) · [总控网页](./web/README.md) · [接口字段](./contracts/README.md) · [Windows 构建和部署](./deploy/README.md)
 
@@ -34,7 +34,7 @@ uv run --no-sync python -m client
 
 ### 更新已有环境
 
-先备份服务端数据库并执行上面的迁移命令至 `0003`，然后更新 API 和网页，再启用新版客户端。旧客户端仍可上报在线状态，没有资源和任务数据时网页显示「未上报」。新版客户端在本机独立运行，登录后创建的任务按原账号补报。未登录时的记录仅在本机查看。客户端扩展继续锁定已核验的 0.2.1，详见[客户端说明](./client/README.md#运行工作流)。
+先备份服务端数据库并执行上面的迁移命令至 `0004`，然后更新 API 和网页，再启用新版客户端。已发布工作流与客户端安装包分别管理。桌面执行器锁定已核验的 0.3.0 扩展，详见[客户端说明](./client/README.md#google-ads-开户与验证)。
 
 ## 验证
 

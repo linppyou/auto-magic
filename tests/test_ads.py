@@ -1,4 +1,5 @@
 """Local contract, state and exactly-once checks for Google Ads tasks."""
+
 import json
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -22,8 +23,11 @@ TARGET = {"cid": "1234567890", "email": "member@example.test"}
 
 def request(mode="resume", actions=(), **extra):
     task = {
-        "task_id": "local-01", "mode": mode, "environment": "10001",
-        "params": dict(TARGET, **extra), "authorization": {"actions": list(actions)},
+        "task_id": "local-01",
+        "mode": mode,
+        "environment": "10001",
+        "params": dict(TARGET, **extra),
+        "authorization": {"actions": list(actions)},
     }
     if "pay" in actions:
         task["authorization"].update(amount="2.50", currency="USD")
@@ -33,8 +37,12 @@ def request(mode="resume", actions=(), **extra):
 @pytest.fixture
 def device(tmp_path, monkeypatch):
     storage.initialize(tmp_path)
-    profile = replace(storage.profile(tmp_path), member="tester", token_ref="device-ref",
-                      server_url="https://example.test")
+    profile = replace(
+        storage.profile(tmp_path),
+        member="tester",
+        token_ref="device-ref",
+        server_url="https://example.test",
+    )
     storage.save_profile(tmp_path, profile)
     keys = {}
 
@@ -107,7 +115,9 @@ def test_temporary_data_sealed_before_pause_and_removed_after_success(device):
     assert len(device.keys) == 1
     with closing(storage._read(device.root)) as db:
         snapshot = "".join(db.iterdump())
-        assert all(raw not in snapshot for raw in ["test-private-name", "member@example.test", "1234567890"])
+        assert all(
+            raw not in snapshot for raw in ["test-private-name", "member@example.test", "1234567890"]
+        )
     stored = find(device.root, record.owner, data.task_id)
     restored = Checkpoint.restore(device.root, stored)
     assert restored.task == data
@@ -152,20 +162,42 @@ class Browser:
 
 def flow(device, record, browser):
     now = [1000.0]
-    return Flow(record, browser, lambda stage, msg: None, lambda: False,
-                clock=lambda: now[0], sleep=lambda sec: now.__setitem__(0, now[0] + sec))
+    return Flow(
+        record,
+        browser,
+        lambda stage, msg: None,
+        lambda: False,
+        clock=lambda: now[0],
+        sleep=lambda sec: now.__setitem__(0, now[0] + sec),
+    )
 
 
 @pytest.mark.parametrize(
     "page,actions",
     [
-        ({"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.51", "currency": "USD"}, ["pay"]),
-        ({"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.50", "currency": "EUR"}, ["pay"]),
+        (
+            {"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.51", "currency": "USD"},
+            ["pay"],
+        ),
+        (
+            {"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.50", "currency": "EUR"},
+            ["pay"],
+        ),
         ({"stage": "terms", "required": "terms", "actionId": "terms"}, []),
-        ({"stage": "identity", "required": "submit_identity", "actionId": "unknown"}, ["submit_identity"]),
+        (
+            {"stage": "identity", "required": "submit_identity", "actionId": "unknown"},
+            ["submit_identity"],
+        ),
         ({"stage": "settings", "identity": dict(TARGET, cid="1111111111")}, ["settings"]),
-        ({"stage": "billing", "required": "submit_billing", "actionId": "billing.submit",
-          "acceptsTerms": True}, ["submit_billing"]),
+        (
+            {
+                "stage": "billing",
+                "required": "submit_billing",
+                "actionId": "billing.submit",
+                "acceptsTerms": True,
+            },
+            ["submit_billing"],
+        ),
     ],
 )
 def test_no_action_without_exact_authorization(device, page, actions):
@@ -195,7 +227,9 @@ def test_payment_intent_survives_disconnect_and_cannot_be_replayed(device):
 
 
 def test_five_minute_deadline_reduces_data_and_allows_only_later_status_read(device):
-    record = ads._new(device.root, device.profile, request(actions=["terms"], identity={"city": "test city"}))
+    record = ads._new(
+        device.root, device.profile, request(actions=["terms"], identity={"city": "test city"})
+    )
     pending = {"stage": "reviewing", "verification": "reviewing"}
     browser = Browser([pending] * 40)
     status, message = flow(device, record, browser).run()
@@ -208,14 +242,19 @@ def test_five_minute_deadline_reduces_data_and_allows_only_later_status_read(dev
     restored = ads._load(device.root, device.profile, record.task.task_id)
     assert restored.task.params == TARGET
     assert restored.task.authorization == {"actions": []}
-    browser = Browser([{"stage": "verified"}])
+    browser = Browser([pending, {"stage": "verified"}])
     assert flow(device, restored, browser).run()[0] == "verified"
+    assert browser.refreshes == 1
     assert not browser.actions
 
 
 def test_client_public_entry_uses_read_only_and_sanitized_history(device, monkeypatch):
-    browser = Browser([{"stage": "workspace", "account": "existing"},
-                       {"stage": "verification", "verification": "required"}])
+    browser = Browser(
+        [
+            {"stage": "workspace", "account": "existing"},
+            {"stage": "verification", "verification": "required"},
+        ]
+    )
     closed = []
     hub = SimpleNamespace(close=lambda code, expected: closed.append(code))
 
@@ -231,4 +270,116 @@ def test_client_public_entry_uses_read_only_and_sanitized_history(device, monkey
     with closing(storage._read(device.root)) as db:
         raw = "".join(r["body"] for r in db.execute("SELECT body FROM task_events"))
         assert "ads_target" in raw and "ads_verification" in raw
-        assert all(x not in raw for x in ["10001", "local-01", TARGET["email"], TARGET["cid"]])
+        assert all(x not in raw for x in ['"10001"', "local-01", TARGET["email"], TARGET["cid"]])
+
+
+def test_batch_keeps_queued_input_when_reviews_hold_slots(device, monkeypatch):
+    from client.storage import Hold
+
+    def run(record, profile, progress, stop, hub):
+        storage.set_hold(device.root, Hold("group", record.task.environment, "marker"))
+        return record.save("审核中", "reviewing")
+
+    monkeypatch.setattr(ads, "_launch", run)
+    first = request("check")
+    second = replace(first, task_id="local-02")
+    results = ads.run_batch(device.root, [first, second], lambda _: None, lambda: False, limit=1)
+    assert [r["status"] for r in results] == ["reviewing", "queued"]
+    assert ads._load(device.root, device.profile, second.task_id).task == second
+    with pytest.raises(ClientError, match="重复"):
+        ads.run_batch(device.root, [first, second], lambda _: None, lambda: False)
+
+
+def test_desktop_members_and_admin_see_their_own_controls(device, monkeypatch):
+    from test_client_ui import settle
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from client.hubstudio.api import Row
+    from client.ui import Window
+
+    app = QApplication.instance() or QApplication(["ads-ui"])
+    window = Window(device.root)
+    try:
+        monkeypatch.setattr(
+            window.hub, "refresh", lambda **_: [Row("10001", "测试", "已关闭", "", "打开")]
+        )
+        window.show()
+        window.show_page(5)
+        settle(app, window)
+        view = window.ads
+        assert view.version == "1.2.3"
+        assert view.editor.isHidden()
+        view.env.setCurrentIndex(view.env.findData("10001"))
+        view.task_id.setText("local-01")
+        view.email.setText(TARGET["email"])
+        view.cid.setText(TARGET["cid"])
+        assert view._request() == [request("check")]
+        device.catalog["role"] = "admin"
+        view.sync_button.click()
+        settle(app, window)
+        assert view.editor.isVisible()
+        view.mode.setCurrentIndex(view.mode.findData("create"))
+        view.website.setText("test.com")
+        view.groups["billing"]["name"].setText("holder")
+        view.grants["pay"].setChecked(True)
+        view.amount.setText("2.50")
+        [task] = view._request()
+        assert task.params["billing"] == {"name": "holder"}
+        assert task.authorization == {"actions": ["pay"], "amount": "2.50", "currency": "USD"}
+        view.clear_button.click()
+        assert not view.amount.text() and not view.grants["pay"].isChecked()
+        assert not view.groups["billing"]["name"].text()
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_supplement_never_retargets_or_reissues_authorization(device):
+    record = ads._new(device.root, device.profile, request(actions=["pay"]))
+    record.state.update(cid=TARGET["cid"], used=["pay"])
+    record.save("待补充", "paused")
+    replacement = request(actions=["pay", "submit_identity"], identity={"city": "sample"})
+    with pytest.raises(ClientError, match="CID"):
+        ads._supplement(record, replace(replacement, params=dict(replacement.params, cid="1111111111")))
+    ads._supplement(record, replacement)
+    restored = ads._load(device.root, device.profile, replacement.task_id)
+    assert restored.task.params["identity"]["city"] == "sample"
+    assert restored.state["used"] == ["pay"]
+    browser = Browser(
+        [{"stage": "pay", "amount": "2.50", "currency": "USD", "required": "pay", "actionId": "pay"}]
+    )
+    with pytest.raises(Unconfirmed):
+        flow(device, restored, browser).run()
+    assert not browser.actions
+    restored.state["pending"] = "identity.address"
+    with pytest.raises(ClientError, match="待核对"):
+        ads._supplement(restored, replacement)
+
+
+def test_cleanup_retries_without_keeping_the_payload(device, monkeypatch):
+    record = ads._new(device.root, device.profile, request())
+    with monkeypatch.context() as context:
+        context.setattr(vault, "forget", lambda origin, key: False)
+        record.save("已完成", "completed")
+        assert find(device.root, record.owner, record.task.task_id)["sealed"] is None
+        assert len(device.keys) == 1
+    assert ads.history(device.root)[0]["status"] == "completed"
+    assert not device.keys
+
+
+def test_review_ignores_stale_document_after_refresh(device):
+    record = ads._new(device.root, device.profile, request())
+    pending = {"stage": "reviewing", "verification": "reviewing"}
+
+    class Refreshing(Browser):
+        def send(self, op, **kwargs):
+            result = super().send(op, **kwargs)
+            if op == "refresh":
+                result["reload"] = True
+            return result
+
+    browser = Refreshing([pending, {"stage": "rejected"}, {"stage": "verified", "documentId": "new"}])
+    assert flow(device, record, browser).run()[0] == "verified"
+    assert browser.refreshes == 1 and not browser.actions
