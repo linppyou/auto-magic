@@ -6,11 +6,13 @@ from pathlib import Path
 
 import httpx
 
-from contracts.ads_catalog import WORKFLOW_ID, graph_digest, normalize_graph
+from contracts.ads_catalog import EDITABLE_SCHEMA, WORKFLOW_ID, graph_digest, normalize_graph
 from contracts.release import version_tuple
 
 from . import reporting, storage
 from .storage import ClientError, Profile
+
+_capability_synced: set[tuple[Path, str]] = set()
 
 
 def cached(root: Path) -> dict:
@@ -35,6 +37,7 @@ def _get(profile: Profile, path: str) -> dict:
     try:
         response = httpx.get(
             f"{reporting.origin(profile.server_url)}/api/v1/workflows/{path}",
+            params={"schema_version": EDITABLE_SCHEMA} if path == "catalog" else None,
             headers={"Authorization": "Bearer " + reporting.credentials(profile)},
             trust_env=False,
             timeout=10,
@@ -72,7 +75,9 @@ def _fetch(profile: Profile, item: dict) -> dict:
 
 def sync(root: Path, *, revision: int | None = None) -> dict:
     profile = storage.profile(root)
-    if revision is not None:
+    # The same head revision can yield a different default after a client upgrades.
+    key = (root.resolve(), profile.device_id)
+    if revision is not None and key in _capability_synced:
         with closing(storage._read(root)) as db:
             row = db.execute(
                 "SELECT revision FROM ads_catalog WHERE owner=?", (profile.device_id,)
@@ -106,13 +111,15 @@ def sync(root: Path, *, revision: int | None = None) -> dict:
             if saved[0] != item["digest"]:
                 raise ClientError("同一版本的工作流摘要发生变化，已停止同步。")
         default = entries[0][0]["version"] if entries else None
-        db.execute(
+        result = db.execute(
             """INSERT INTO ads_catalog VALUES(?,?,?,?)
                ON CONFLICT(owner) DO UPDATE SET revision=excluded.revision,
                version=excluded.version, role=excluded.role
                WHERE excluded.revision >= ads_catalog.revision""",
             (profile.device_id, data["revision"], default, data["role"]),
         )
+    if result.rowcount:
+        _capability_synced.add(key)
     return data
 
 

@@ -41,7 +41,7 @@ def machine(tmp_path, monkeypatch):
     state.make = lambda limit: dispatcher.Dispatcher(hub, storage.profile(tmp_path), limit, monitor)
 
     @contextmanager
-    def preview(code, extension, *, before_open, on_open, on_close):
+    def preview(code, extension, *, before_open, on_open, on_close, expected_team=None):
         for _ in range(5):
             if before_open():
                 break

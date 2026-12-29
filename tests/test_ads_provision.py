@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
+from conftest import mock_environment_pages
 from test_ads import TARGET, Browser, request
 from test_ads import device as device
 from test_hub_provision import EMAIL, PROXY
@@ -41,7 +42,8 @@ def provision(device, setup, monkeypatch):
     closed = []
 
     @contextmanager
-    def session(hub, code, resume_marker=None):
+    def session(hub, code, *, resume_marker=None, expected_team=None):
+        assert expected_team == (fake.team if code == "42" else None)
         entered.append(code)
         browser = Browser(
             [
@@ -52,7 +54,7 @@ def provision(device, setup, monkeypatch):
                 }
             ]
         )
-        yield browser, SimpleNamespace(marker="launch")
+        yield browser, SimpleNamespace(group_code=expected_team or "", marker="launch")
         assert not browser.actions
 
     monkeypatch.setattr(ads_browser, "session", session)
@@ -167,7 +169,7 @@ def test_environment_table_shortcut_picks_exact_id_without_launching(device, mon
         Row("102", "同名", "已关闭", "", "打开"),
         Row("103", "忙", "使用中", ""),
     ]
-    monkeypatch.setattr(window.hub, "refresh", lambda **_: rows)
+    mock_environment_pages(window, monkeypatch, lambda **_: rows)
     try:
         window.show()
         window._refresh()

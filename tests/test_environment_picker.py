@@ -110,3 +110,70 @@ def test_large_list_select_by_click_with_full_identifier_in_narrow_control(picke
         )
         assert option.currentText.endswith(target.code)
         assert option.fontMetrics.horizontalAdvance(option.currentText) <= field.width()
+
+
+def test_remote_picker_debounces_ignores_stale_results_and_pins_the_selected_row(picker):
+    first = replace(environment("11", "当前环境页"), team="team")
+    chosen = replace(environment("29", "服务端结果"), team="team")
+    unavailable = replace(environment("30", "已占用"), state="已打开", action="关闭", team="team")
+    calls = []
+    picker.remote_requested.connect(lambda query, page: calls.append((query, page)))
+    picker.set_remote()
+    picker.set_rows([first])
+    picker.showPopup()
+    assert calls == [("", 1)] and picker.results.model().rowCount() == 0
+    picker.set_remote_results("", 1, [first], 21)
+    assert picker.results.model().rowCount() == 1
+
+    picker.search.setText("  ab")
+    picker.search.setText("  exact  ")
+    picker.set_remote_results("", 1, [first], 21)
+    assert picker.results.model().rowCount() == 0
+    assert calls == [("", 1)]
+    QTest.qWait(325)
+    assert calls == [("", 1), ("exact", 1)]
+    picker.set_remote_results("ab", 1, [first], 1)
+    assert picker.results.model().rowCount() == 0
+    picker.set_remote_results("exact", 1, [chosen, unavailable], 2)
+    assert picker.results.model().rowCount() == 1
+    # Query semantics belong to HubStudio, so a server-returned row can be
+    # selected even when its label does not include the search text.
+    QTest.keyClick(picker.search, Qt.Key.Key_Return)
+    assert picker.current_row() == chosen and not picker.popup.isVisible()
+    picker.set_rows([first])
+    assert picker.current_row() == chosen and picker.currentData() == chosen.code
+
+    picker.showPopup()
+    picker.set_remote_results("", 1, [first], 1)
+    assert picker.results.model().rowCount() == 1
+    assert picker.results.model().index(0).data(Qt.ItemDataRole.UserRole) == first.code
+    assert picker.current_row() == chosen
+    picker.set_rows([first, replace(chosen, action="", state="启动中")])
+    assert picker.current_row() is None
+
+
+def test_remote_picker_pages_and_invalidates_a_pin_from_another_team(picker):
+    old = replace(environment("11", "初始环境"), team="old")
+    other = replace(environment("22", "另一团队"), team="new")
+    busy = replace(environment("33", "不可选"), state="使用中", action="", team="old")
+    calls = []
+    picker.remote_requested.connect(lambda query, page: calls.append((query, page)))
+    picker.set_remote()
+    assert picker.select_row(old)
+    assert not picker.select_row(busy)
+    picker.showPopup()
+    picker.set_remote_results("", 1, [busy], 41)
+    assert picker.page_label.text() == "第 1 / 3 页" and picker.next_page.isEnabled()
+    assert picker.results.model().rowCount() == 0 and picker.current_row() == old
+    picker.next_page.click()
+    assert calls[-1] == ("", 2) and not picker.next_page.isEnabled()
+    picker.set_remote_results("", 1, [old], 1)
+    assert picker.results.model().rowCount() == 0
+    picker.set_remote_results("", 2, [other], 41)
+    assert picker.page_label.text() == "第 2 / 3 页" and picker.previous_page.isEnabled()
+    assert picker.current_row() is None
+    picker.previous_page.click()
+    assert calls[-1] == ("", 1)
+    picker.hidePopup()
+    picker.set_remote_results("", 1, [old], 1)
+    assert picker.results.model().rowCount() == 0

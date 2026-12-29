@@ -2,15 +2,20 @@
 
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 from test_ads import TARGET, request
 from test_ads import device as device
+from test_server import device_login, login
+from test_server import system as system
 
-from client.ads_browser import Bridge
+from client.ads_browser import Bridge, _browser_endpoint
 from client.ads_flow import Flow
 from client.ads_state import Checkpoint
 from client.workflows import bundle
@@ -90,7 +95,7 @@ window.render('business');
 
 
 @pytest.fixture
-def chromium(tmp_path):
+def browser_session(tmp_path):
     from playwright.sync_api import sync_playwright
 
     extension = bundle.prepare(tmp_path)
@@ -100,22 +105,54 @@ def chromium(tmp_path):
         pw.chromium.launch_persistent_context(
             str(user_dir),
             channel="chromium",
-            headless=True,
+            headless=os.environ.get("AM_AUTOMA_HEADED") != "1",
             viewport={"width": 1280, "height": 840},
             args=[
                 "--remote-debugging-port=0",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
                 f"--load-extension={extension}",
                 f"--disable-extensions-except={extension}",
+                *(["--disable-gpu"] if os.name == "nt" else []),
             ],
         ) as context,
     ):
-        port = int((user_dir / "DevToolsActivePort").read_text().splitlines()[0])
         context.route(
             "https://ads.google.com/**", lambda route: route.fulfill(content_type="text/html", body=SITE)
         )
-        with closing(Bridge(port, lambda: None)) as bridge:
-            yield context, bridge
+        yield context, user_dir
+
+
+@pytest.fixture
+def chromium(browser_session):
+    context, user_dir = browser_session
+    ready_by = time.monotonic() + 45
+    while True:
+        try:
+            port = int((user_dir / "DevToolsActivePort").read_text().splitlines()[0])
+            _browser_endpoint(port)
+            break
+        except (OSError, httpx.HTTPError, IndexError, KeyError, ValueError):
+            if time.monotonic() >= ready_by:
+                raise
+            context.pages[0].wait_for_timeout(250)
+    with closing(Bridge(port, lambda: None)) as bridge:
+        yield context, bridge
+
+
+@pytest.fixture
+def editor_chromium(browser_session):
+    """Drive the editor's real broker without a second CDP connection."""
+    context, _ = browser_session
+    control = context.new_page()
+    control.goto(f"chrome-extension://{bundle.EXTENSION_ID}/auto-magic.html", timeout=90000)
+    control.wait_for_function("typeof globalThis.autoMagicAds === 'function'", timeout=60000)
+
+    def send(operation, **fields):
+        return control.evaluate(
+            "command => globalThis.autoMagicAds(command)", {"op": operation, **fields}
+        )
+
+    return context, SimpleNamespace(send=send)
 
 
 def prepared_tab(context):
@@ -133,7 +170,54 @@ def prepared_tab(context):
     return page, tab
 
 
-def test_complete_mock_signup_chromium(chromium, device):
+def test_editable_standalone_fill_then_click_changes_real_controls(chromium, device):
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    page.evaluate("""() => {
+        document.querySelector('main h1').textContent = 'Tell us about your business';
+        const website = document.querySelector('#website');
+        website.parentElement.firstChild.textContent = 'Campaign destination';
+        const next = document.querySelector('main button');
+        next.onclick = () => { window.chosenButton = 'Next'; };
+        const alternate = next.cloneNode(true);
+        alternate.textContent = 'Continue';
+        alternate.onclick = () => { window.chosenButton = 'Continue'; };
+        next.after(alternate);
+    }""")
+    nodes = [
+        {"id": "manual", "label": "trigger", "data": {"type": "manual"}},
+        {
+            "id": "fill-site",
+            "label": "ads-action",
+            "data": {"control": "business.website", "label": "Campaign destination"},
+        },
+        {
+            "id": "click-alternate",
+            "label": "ads-action",
+            "data": {"control": "business.next", "label": "Continue"},
+        },
+    ]
+    edges = [
+        {
+            "source": start["id"],
+            "target": end["id"],
+            "sourceHandle": start["id"] + "-output-1",
+            "targetHandle": end["id"] + "-input-1",
+        }
+        for start, end in zip(nodes, nodes[1:])
+    ]
+    graph = normalize_graph({"schemaVersion": 2, "nodes": nodes, "edges": edges})
+    task = request("create", website_url="test.com")
+    record = Checkpoint(device.root, device.profile.device_id, task, "0.0.0", graph, True)
+    record.state["tab"] = tab
+    record.begin()
+    assert Flow(record, bridge, lambda *_: None, lambda: False).run()[0] == "completed"
+    assert page.evaluate("window.chosenButton") == "Continue"
+    assert page.evaluate("window.steps") == [["business", True]]
+
+
+@pytest.mark.parametrize("editable", [False, True], ids=["legacy", "editable"])
+def test_complete_mock_signup_chromium(chromium, device, editable):
     context, bridge = chromium
     page, tab = prepared_tab(context)
     data = request(
@@ -156,7 +240,8 @@ def test_complete_mock_signup_chromium(chromium, device):
             },
         },
     )
-    checkpoint = Checkpoint(device.root, device.profile.device_id, data, "1.2.3", device.graph, False)
+    graph = normalize_graph({**device.graph, "schemaVersion": 2}) if editable else device.graph
+    checkpoint = Checkpoint(device.root, device.profile.device_id, data, "1.2.3", graph, False)
     checkpoint.state["tab"] = tab
     checkpoint.begin()
     seen = set()
@@ -199,10 +284,7 @@ def test_complete_mock_signup_chromium(chromium, device):
     assert not checkpoint.state.get("pending")
 
 
-def test_editor_export_and_draft_parameters(chromium):
-    from playwright.sync_api import expect
-
-    context, bridge = chromium
+def open_editor(context, bridge):
     launcher = context.pages[0]
     response = bridge.send("admin", environment="10001")
     assert response["editor"]
@@ -212,13 +294,24 @@ def test_editor_export_and_draft_parameters(chromium):
         if editor:
             break
     assert editor
+    editor.set_viewport_size({"width": 1920, "height": 920})
+    return editor, response["editor"]
+
+
+def test_editor_export_and_draft_parameters(editor_chromium):
+    from playwright.sync_api import expect
+
+    context, bridge = editor_chromium
+    editor, editor_id = open_editor(context, bridge)
     run = editor.locator('button[aria-label="执行"],button[aria-label="Execute"]')
     expect(editor.locator(".vue-flow__edge")).to_have_count(6)
+    editor.locator('[data-block-id="ads-review"] .block-base__content').dblclick()
+    editor.get_by_label("审核查询间隔（秒）").fill("20")
+    editor.get_by_role("button", name="保存", exact=True).click()
     run.click()
     dialog = editor.locator("#am-ads-editor")
     expect(dialog).to_be_visible()
     dialog.locator("[name=email]").fill(TARGET["email"])
-    dialog.locator("[name=interval]").fill("20")
     with editor.expect_download() as export:
         dialog.get_by_role("button", name="导出发布文件").click()
     data = export.value.path().read_text()
@@ -226,7 +319,7 @@ def test_editor_export_and_draft_parameters(chromium):
     assert normalize_graph(json.loads(data))["nodes"][-1]["data"] == {"intervalSeconds": 20}
     dialog.get_by_role("button", name="在当前环境运行").click()
     editor.wait_for_timeout(200)
-    task = bridge.send("take", editor=response["editor"])["job"]
+    task = bridge.send("take", editor=editor_id)["job"]
     assert task["task"]["params"]["email"] == TARGET["email"]
     assert normalize_graph(task["graph"]) == normalize_graph(json.loads(data))
     assert bridge.send("notify", value={"done": True, "message": "已完成只读查询"})["connected"]
@@ -235,10 +328,104 @@ def test_editor_export_and_draft_parameters(chromium):
     assert TARGET["email"] not in stored
 
 
-def test_editor_upgrade_preserves_draft_and_adds_disabled_guide(chromium):
+def test_native_editor_saves_and_exports_reordered_ads_actions(editor_chromium, request):
     from playwright.sync_api import expect
 
-    context, bridge = chromium
+    context, bridge = editor_chromium
+    editor, editor_id = open_editor(context, bridge)
+    nodes = editor.locator(".vue-flow__node")
+    edges = editor.locator(".vue-flow__edge")
+    expect(nodes).to_have_count(7)
+    expect(edges).to_have_count(6)
+
+    def block(code):
+        return editor.locator(f'[data-block-id="{code}"]')
+
+    for code in ("ads-target", "ads-settings", "ads-billing", "ads-verification"):
+        block(code).locator(".block-base__content").hover()
+        block(code).get_by_title("Delete block", exact=True).click()
+    expect(nodes).to_have_count(3)
+    expect(edges).to_have_count(0)
+
+    editor.locator("#search-input input").fill("Ads 页面动作")
+    palette = editor.locator('[draggable="true"]').filter(has_text="Ads 页面动作")
+    palette.drag_to(editor.locator(".vue-flow__pane"), target_position={"x": 700, "y": 320})
+    expect(nodes).to_have_count(4)
+    action = nodes.filter(has_text="Ads 页面动作")
+    action.locator(".block-base__content").dblclick()
+    editor.get_by_role("combobox", name="页面动作", exact=True).select_option("goal.account")
+    editor.get_by_label("仅设置账号选项的网页名称").fill("Account only")
+
+    business = block("ads-business")
+    business.locator(".block-base__content").dblclick()
+    editor.get_by_label("网站地址输入框的网页名称").fill("Business website")
+    editor.get_by_label("网站页下一步按钮的网页名称").fill("Proceed")
+
+    def connect(source, target):
+        source.locator(".vue-flow__handle.source").drag_to(target.locator(".vue-flow__handle.target"))
+
+    connect(block("trigger"), block("ads-review"))
+    connect(block("ads-review"), business)
+    connect(business, action)
+    expect(edges).to_have_count(3)
+    save = editor.get_by_role("button", name="保存", exact=True)
+    expect(save.locator(".animate-ping")).to_be_visible()
+    save.click()
+    expect(save.locator(".animate-ping")).to_be_hidden()
+    editor.reload()
+    expect(nodes).to_have_count(4)
+    expect(edges).to_have_count(3)
+    business.locator(".block-base__content").dblclick()
+    expect(editor.get_by_label("网站地址输入框的网页名称")).to_have_value("Business website")
+    expect(editor.get_by_label("网站页下一步按钮的网页名称")).to_have_value("Proceed")
+
+    assert not bridge.send("take", editor=editor_id).get("closed")
+    editor.get_by_role("button", name="执行", exact=True).click()
+    with editor.expect_download() as exported:
+        editor.get_by_role("button", name="导出发布文件").click()
+    assert exported.value.suggested_filename == "ads-onboarding.automa.json"
+    raw = exported.value.path().read_bytes()
+    downloaded = json.loads(raw)
+    graph = normalize_graph(downloaded)
+    assert graph["schemaVersion"] == 2
+    assert [node["label"] for node in graph["nodes"]] == [
+        "trigger",
+        "ads-review",
+        "ads-business",
+        "ads-action",
+    ]
+    assert graph["nodes"][2]["data"] == {
+        "actions": {"business.website": "Business website", "business.next": "Proceed"}
+    }
+    assert graph["nodes"][3]["data"] == {"control": "goal.account", "label": "Account only"}
+
+    if target := os.environ.get("AM_AUTOMA_CAPTURE_EXPORT"):
+        Path(target).write_bytes(raw)
+    else:
+        assert_published_editor_export(request.getfixturevalue("system"), downloaded)
+
+
+def assert_published_editor_export(system, downloaded):
+    graph = normalize_graph(downloaded)
+    http = system[0]
+    login(http)
+    publication = http.post(
+        "/api/v1/admin/workflows/ads-onboarding/publish",
+        json={"graph": downloaded, "version": "2.0.0", "expected_revision": 0},
+    )
+    assert publication.status_code == 200, publication.text
+    _, headers = device_login(system)
+    base = "/api/v1/workflows"
+    catalog = http.get(f"{base}/catalog", headers=headers, params={"schema_version": 2}).json()
+    assert [item["version"] for item in catalog["items"]] == ["2.0.0"]
+    released = http.get(f"{base}/ads-onboarding/2.0.0", headers=headers).json()
+    assert released["graph"] == graph and released["digest"] == publication.json()["digest"]
+
+
+def test_editor_upgrade_preserves_draft_and_adds_disabled_guide(editor_chromium):
+    from playwright.sync_api import expect
+
+    context, bridge = editor_chromium
     launcher = context.new_page()
     launcher.goto(f"chrome-extension://{bundle.EXTENSION_ID}/auto-magic.html")
     diagram = Path("deploy/automa/ads-before-ssn.automa.json").read_bytes()
@@ -254,10 +441,14 @@ def test_editor_upgrade_preserves_draft_and_adds_disabled_guide(chromium):
     read_flows = "async () => Object.values((await chrome.storage.local.get('workflows')).workflows)"
     template = json.loads(Path("deploy/automa/extension/ads-onboarding.automa.json").read_bytes())
     template.update(id="auto-magic-ads-signup", name="已编辑的开户草稿")
+    trigger = template["drawflow"]["nodes"][0]["data"]
+    trigger.pop("adsSchema")
+    template["drawflow"]["nodes"][-1]["data"]["intervalSeconds"] = 23
     launcher.evaluate(
         "workflow => chrome.storage.local.set({ workflows: { [workflow.id]: workflow } })", template
     )
     bridge.send("admin", environment="10001")
+    trigger["adsSchema"] = 2
     flows = launcher.evaluate(read_flows)
     assert len(flows) == 2
     assert next(f for f in flows if f["id"] == template["id"]) == template

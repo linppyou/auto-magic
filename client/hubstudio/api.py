@@ -3,7 +3,7 @@
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock
@@ -14,6 +14,18 @@ from ..reporting import origin
 from ..storage import ClientError, HubSettings
 
 _PROVISION_MARKER = re.compile(r"^Auto Magic · [0-9a-f]{32}$", re.MULTILINE)
+_ENVIRONMENT_PAGE_SIZE = 200
+_DISPLAY_PAGE_SIZE = 100
+_MINIMUM_PAGE_SIZE = 50
+ENVIRONMENT_PAGE_SIZE = 20
+_ENVIRONMENT_FILTERS = {
+    "name": "containerName",
+    "id": "containerCodes",
+    "serial": "serialNumbers",
+    "remark": "remark",
+    "ip": "ipAddress",
+}
+_REQUEST_TIMEOUT = "Hubstudio 请求超时，请在本机核实后刷新。"
 
 
 @dataclass(frozen=True)
@@ -81,14 +93,37 @@ class Row:
     reason: str
     action: str = ""
     details: EnvironmentDetails = field(default_factory=EnvironmentDetails, repr=False)
+    team: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class EnvironmentPage:
+    rows: list[Row]
+    total: int
+    page: int
+    team: str = ""
+    size: int = ENVIRONMENT_PAGE_SIZE
 
 
 class HubError(ClientError):
     pass
 
 
+class HubReadTimeout(HubError):
+    pass
+
+
 class RateLimited(HubError):
     pass
+
+
+class RefreshCancelled(ClientError):
+    pass
+
+
+def check_refresh_cancelled(cancel: Callable[[], bool] | None):
+    if cancel is not None and cancel():
+        raise RefreshCancelled("已取消刷新 Hubstudio 环境。")
 
 
 def _id(value) -> str:
@@ -139,18 +174,22 @@ class LocalAPI:
         self.list_timeout = list_timeout
         self._next: dict[str, float] = {}
         self._backoff: dict[str, int] = {}
+        self._pacing = Lock()
         self._status_lock = Lock()
 
     def _request(
-        self, path: str, body: dict, *, timeout=8, guard: Callable[[], bool] | None = None
+        self, path: str, body: dict, *, timeout=8, guard: Callable[[], bool] | None = None, cancel=None
     ) -> dict:
-        delay = self._next.get(path, 0) - time.monotonic()
-        if delay > 0.65:
-            raise RateLimited("Hubstudio 接口限流，稍后会自动重试。")
-        if delay > 0:
-            time.sleep(delay)
+        with self._pacing:
+            check_refresh_cancelled(cancel)
+            delay = self._next.get(path, 0) - time.monotonic()
+            if delay > 0.65:
+                raise RateLimited("Hubstudio 接口限流，稍后会自动重试。")
+            if delay > 0:
+                time.sleep(delay)
+            check_refresh_cancelled(cancel)
+            self._next[path] = time.monotonic() + 0.62
         headers = {"Accept-Language": "zh-CN"}
-        self._next[path] = time.monotonic() + 0.62
         try:
             with httpx.Client(timeout=timeout, trust_env=False, transport=self._transport) as client:
                 if guard is not None and not guard():
@@ -177,14 +216,19 @@ class LocalAPI:
             if not isinstance(data, dict):
                 raise ValueError
             _check_result(_id(data.get("statusCode", 0)), data)
-            self._backoff.pop(path, None)
+            with self._pacing:
+                if self._next[path] <= time.monotonic() + 0.65:
+                    self._backoff.pop(path, None)
             return data
         except RateLimited:
-            self._backoff[path] = min(60, self._backoff.get(path, 5) * 2)
-            self._next[path] = time.monotonic() + self._backoff[path]
+            with self._pacing:
+                self._backoff[path] = min(60, self._backoff.get(path, 5) * 2)
+                self._next[path] = time.monotonic() + self._backoff[path]
             raise
+        except httpx.ReadTimeout:
+            raise HubReadTimeout(_REQUEST_TIMEOUT) from None
         except httpx.TimeoutException:
-            raise HubError("Hubstudio 请求超时，请在本机核实后刷新。") from None
+            raise HubError(_REQUEST_TIMEOUT) from None
         except httpx.HTTPError:
             raise HubError(
                 "无法连接 Hubstudio，请在官方客户端登录并开启本地 API（端口 6873）。"
@@ -192,33 +236,188 @@ class LocalAPI:
         except ValueError:
             raise HubError("Hubstudio 响应格式不正确，请检查接口版本。") from None
 
-    def list_environments(self) -> dict[str, str]:
+    def list_environments(
+        self,
+        *,
+        progress: Callable[[str], None] | None = None,
+        cancel: Callable[[], bool] | None = None,
+        preview: Callable[[list[Row]], None] | None = None,
+        display_only: bool = False,
+    ) -> dict[str, str]:
         """Replace name and display caches only after all pages have succeeded."""
         visible: dict[str, str] = {}
-        groups: dict[str, str] = {}
         details: dict[str, EnvironmentDetails] = {}
+        total = None
+        team = ""
+        pending_rows: list[Row] = []
         page = 1
+        size = _DISPLAY_PAGE_SIZE if display_only else _ENVIRONMENT_PAGE_SIZE
+        aligned = True
+        strict_paging = False
+        retrying = False
+        repeated_page = False
         while True:
-            data = self._request("env/list", {"current": page, "size": 200}, timeout=self.list_timeout)
+            check_refresh_cancelled(cancel)
+            if progress is not None:
+                pages = (total + size - 1) // size if strict_paging and total is not None else None
+                suffix = f"{page}/{pages} 页" if pages else f"第 {page} 页"
+                activity = "上一请求超时，正在重试" if retrying else "正在读取"
+                progress(
+                    f"{activity} Hubstudio 环境列表（{suffix}，每页 {size} 条，已读取 {len(visible)} 个环境）…"
+                )
+            try:
+                data = self._request(
+                    "env/list", {"current": page, "size": size}, timeout=self.list_timeout, cancel=cancel
+                )
+            except HubReadTimeout:
+                check_refresh_cancelled(cancel)
+                smaller = size // 2
+                if size > _MINIMUM_PAGE_SIZE and aligned and len(visible) % smaller == 0:
+                    size = smaller
+                    page = len(visible) // size + 1
+                    strict_paging = True
+                elif repeated_page:
+                    raise HubReadTimeout(
+                        f"Hubstudio 环境列表第 {page} 页请求超时，重试后仍未返回。请检查本机 Hubstudio 后刷新。"
+                    ) from None
+                else:
+                    repeated_page = True
+                retrying = True
+                continue
+            check_refresh_cancelled(cancel)
+            team = _group(data, team)
+            if "total" in data:
+                count = _id(data["total"])
+                if not count.isascii() or not count.isdecimal():
+                    raise HubError("Hubstudio 环境列表总数无效。")
+                reported = int(count)
+                if total is not None and total != reported:
+                    raise HubError("Hubstudio 环境列表分页总数变化，请刷新后重试。")
+                total = reported
             rows = data.get("list")
-            if not isinstance(rows, list):
+            if not isinstance(rows, list) or len(rows) > size:
                 raise HubError("Hubstudio 未返回有效的环境列表。")
+            if total is not None:
+                remaining = total - len(visible)
+                if (
+                    len(rows) > remaining
+                    or (not rows and remaining)
+                    or (strict_paging and len(rows) != min(size, remaining))
+                ):
+                    raise HubError("Hubstudio 环境列表分页不完整，请刷新后重试。")
             for item in rows:
                 if not isinstance(item, dict) or not (code := _id(item.get("containerCode"))):
                     raise HubError("环境列表缺少有效的环境 ID。")
                 if code in visible:
                     raise HubError("环境列表分页内容重复，请刷新并确认接口版本。")
-                groups[code] = _group(item, _group(data))
+                team = _group(item, team)
                 details[code] = EnvironmentDetails.from_api(item)
                 name = item.get("containerName")
                 visible[code] = name[:150] if isinstance(name, str) and name else code
-            total = _positive(data.get("total"))
-            if not rows or (total and len(visible) >= total) or (not total and len(rows) < 200):
+                if preview is not None:
+                    pending_rows.append(
+                        Row(code, visible[code], "待核对", "等待核对浏览器状态", details=details[code])
+                    )
+            if preview is not None and rows:
+                preview(pending_rows.copy())
+            if (total is not None and len(visible) == total) or (total is None and len(rows) < size):
                 break
+            aligned = aligned and len(rows) == size
+            strict_paging = strict_paging or (aligned and total is not None)
             page += 1
-        self.groups = groups
+            retrying = repeated_page = False
+        check_refresh_cancelled(cancel)
+        self.groups = dict.fromkeys(visible, team)
         self.details = details
         return visible
+
+    def environment_page(
+        self,
+        page: int = 1,
+        *,
+        field: str = "name",
+        query: str = "",
+        group: str | None = None,
+        cancel=None,
+    ) -> EnvironmentPage:
+        if type(page) is not int or page < 1:
+            raise HubError("请选择有效的环境列表页码。")
+        if not isinstance(field, str) or field not in _ENVIRONMENT_FILTERS or not isinstance(query, str):
+            raise HubError("请选择有效的环境查询方式。")
+        if group is not None and not isinstance(group, str):
+            raise HubError("请选择有效的环境分组。")
+        text = query.strip()
+        group = group.strip() if group else None
+        body = {"current": page, "size": ENVIRONMENT_PAGE_SIZE}
+        if text:
+            if field == "serial":
+                try:
+                    if not text.isascii() or not text.isdecimal():
+                        raise ValueError
+                    value = [int(text)]
+                except ValueError:
+                    raise HubError("请输入数字环境序号。") from None
+            elif field == "id":
+                value = [text]
+            else:
+                value = text
+            body[_ENVIRONMENT_FILTERS[field]] = value
+        if group:
+            body["tagNames"] = [group]
+        data = self._request("env/list", body, timeout=self.list_timeout, cancel=cancel)
+        check_refresh_cancelled(cancel)
+
+        rows = data.get("list")
+        count = _id(data.get("total"))
+        if not isinstance(rows, list) or not count.isascii() or not count.isdecimal():
+            raise HubError("Hubstudio 未返回有效的环境分页结果。")
+        try:
+            total = int(count)
+        except ValueError:
+            raise HubError("Hubstudio 未返回有效的环境分页结果。") from None
+        expected = max(0, min(ENVIRONMENT_PAGE_SIZE, total - (page - 1) * ENVIRONMENT_PAGE_SIZE))
+        if len(rows) != expected or (field == "id" and text and total > 1):
+            raise HubError("Hubstudio 环境分页结果不完整，请刷新后重试。")
+
+        team = _group(data)
+        seen = set()
+        result = []
+        for item in rows:
+            if (
+                not isinstance(item, dict)
+                or not (code := _id(item.get("containerCode")))
+                or code in seen
+            ):
+                raise HubError("环境分页包含无效或重复的环境 ID。")
+            if text and (
+                (field == "id" and code != text)
+                or (field == "serial" and _id(item.get("serialNumber")) != str(value[0]))
+            ):
+                raise HubError("Hubstudio 环境与查询条件不一致。")
+            if group and (not isinstance(item.get("tagName"), str) or item["tagName"].strip() != group):
+                raise HubError("Hubstudio 环境与所选分组不一致。")
+            seen.add(code)
+            team = _group(item, team)
+            name = item.get("containerName")
+            name = name[:150] if isinstance(name, str) and name else code
+            result.append(
+                Row(
+                    code, name, "待核对", "等待核对浏览器状态", details=EnvironmentDetails.from_api(item)
+                )
+            )
+        return EnvironmentPage([replace(row, team=team) for row in result], total, page, team)
+
+    def authorize_environment(self, code: str, expected_team: str) -> str:
+        data = self._request(
+            "env/list", {"containerCodes": [code], "current": 1, "size": 5}, timeout=self.list_timeout
+        )
+        team = _group(data, expected_team)
+        rows = data.get("list")
+        if not isinstance(rows, list) or ("total" in data and _id(data["total"]) != str(len(rows))):
+            raise HubError("Hubstudio 未返回完整的环境查询结果，请刷新后重试。")
+        if len(rows) != 1 or not isinstance(rows[0], dict) or _id(rows[0].get("containerCode")) != code:
+            raise HubError("无法确认所选环境的权限，请检查环境和 Hubstudio 团队后刷新。")
+        return _group(rows[0], team)
 
     def list_groups(self) -> list[str]:
         rows = self._request("group/list", {}).get("list")
@@ -259,27 +458,35 @@ class LocalAPI:
             team=team,
         ).run(code, pending)
 
-    def statuses(self, codes) -> dict[str, Status]:
+    def statuses(self, codes, *, cancel=None, expected_team: str | None = None) -> dict[str, Status]:
         # Worker ownership checks can overlap a slow browser/start call.
         # Keep status requests on one shared rate limit across all workers.
         with self._status_lock:
-            return self._statuses(codes)
+            return self._statuses(codes, cancel=cancel, expected_team=expected_team)
 
-    def _statuses(self, codes) -> dict[str, Status]:
+    def _statuses(self, codes, *, cancel=None, expected_team: str | None = None) -> dict[str, Status]:
         codes = list(dict.fromkeys(codes))
         status = {}
         for start in range(0, len(codes), 200):
             batch = codes[start : start + 200]
-            data = self._request("browser/all-browser-status", {self.config.status_field: batch})
+            data = self._request(
+                "browser/all-browser-status", {self.config.status_field: batch}, cancel=cancel
+            )
+            check_refresh_cancelled(cancel)
             items = data.get("containers")
             if not isinstance(items, list):
                 raise HubError("无法识别环境状态，请核对 Hubstudio 状态接口。")
+            if expected_team is not None:
+                expected_team = _group(data, expected_team)
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 code = _id(item.get("containerCode"))
                 if code in batch:
-                    _group(item, _group(data, self.groups.get(code, "")))
+                    if expected_team is None:
+                        _group(item, _group(data, self.groups.get(code, "")))
+                    else:
+                        expected_team = _group(item, expected_team)
                     # Duplicate rows are ambiguous even if one appears actionable.
                     status[code] = (
                         Status()
@@ -287,6 +494,47 @@ class LocalAPI:
                         else Status(_id(item.get("status")), _positive(item.get("pid")))
                     )
         return {code: status.get(code, Status()) for code in codes}
+
+    def display_statuses(self, codes, held, *, cancel=None) -> dict[str, Status]:
+        codes = tuple(codes)
+        if not codes:
+            return {}
+        with self._status_lock:
+            opened = self._opened_statuses(set(codes), cancel)
+            if opened is None:
+                return self._statuses(codes, cancel=cancel)
+            exact = self._statuses((code for code in codes if code in held), cancel=cancel)
+        # Open-only snapshots accelerate presentation. A hold can only be
+        # reconciled using an exact status, even when absent from the snapshot.
+        closed = Status(self.config.closed)
+        return {code: exact.get(code, opened.get(code, closed)) for code in codes}
+
+    def _opened_statuses(self, scope: set[str], cancel) -> dict[str, Status] | None:
+        try:
+            data = self._request("browser/all-browser-status", {}, cancel=cancel)
+        except RateLimited:
+            raise
+        except HubError as exc:
+            if str(exc) == AUTH_REQUIRED:
+                raise
+            return None
+        check_refresh_cancelled(cancel)
+        rows = data.get("containers")
+        if not isinstance(rows, list) or ("total" in data and _id(data["total"]) != str(len(rows))):
+            return None
+        team = _group(data, next((self.groups[code] for code in scope if self.groups.get(code)), ""))
+        opened = {}
+        for item in rows:
+            if not isinstance(item, dict) or not (code := _id(item.get("containerCode"))):
+                return None
+            if code not in scope:
+                continue
+            status = _id(item.get("status"))
+            if code in opened or status not in {self.config.opened, "1", "2"}:
+                return None
+            team = _group(item, team)
+            opened[code] = Status(status, _positive(item.get("pid")))
+        return opened
 
     def start(self, code: str, marker: str, *, extension: Path | None = None) -> int | None:
         args = [marker]

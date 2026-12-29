@@ -55,7 +55,14 @@ def _profile(root: Path):
     return profile
 
 
-def _new(root: Path, profile: Profile, request: AdsRequest, draft: dict | None = None):
+def _new(
+    root: Path,
+    profile: Profile,
+    request: AdsRequest,
+    draft: dict | None = None,
+    *,
+    expected_team: str = "",
+):
     if find(root, profile.device_id, request.task_id):
         raise ClientError("任务编号已存在，请从原记录继续或使用新的业务编号。")
     if draft is None:
@@ -65,6 +72,8 @@ def _new(root: Path, profile: Profile, request: AdsRequest, draft: dict | None =
             raise ClientError("只有管理员可调试工作流。")
         version, graph = DRAFT_VERSION, normalize_graph(draft)
     record = Checkpoint(root, profile.device_id, request, version, graph, draft is not None)
+    if expected_team:
+        record.state["team"] = expected_team
     record.begin()
     return record
 
@@ -111,6 +120,9 @@ def _run(record: Checkpoint, profile: Profile, bridge, progress: Callable, stop:
     if record.state.get("pending"):
         status = "unknown"
         message = "上一步提交尚无明确回执，暂停并等待核对。"
+    elif record.state.get("graph_pending"):
+        status = "unknown"
+        message = "上一步画布操作尚无明确结果，暂停并等待核对。"
     if status == "reviewing":
         record.state["query_later"] = True
     result = record.save(message, status)
@@ -157,6 +169,8 @@ def _provision(
             setup["team"] = hub.api.groups.get(code, "")
         setup["phase"] = phase
         if phase in ("ready", "manual"):
+            if setup.get("team"):
+                record.state["team"] = setup["team"]
             record.state.pop("provision")
         record.save(messages[phase])
         progress(messages[phase])
@@ -194,16 +208,27 @@ def _launch(record, profile, progress, stop, hub):
     try:
         if record.task.new_environment or "provision" in record.state:
             _provision(record, profile, progress, stop, hub)
-        with ads_browser.session(hub, record.task.environment, resume_marker=marker) as (bridge, hold):
+        with ads_browser.session(
+            hub,
+            record.task.environment,
+            resume_marker=marker,
+            expected_team=record.state.get("team"),
+        ) as (bridge, hold):
             if marker != hold.marker:
                 record.state.pop("tab", None)
+            if hold.group_code:
+                record.state["team"] = hold.group_code
             record.state["marker"] = hold.marker
             record.save("已确认本次环境和插件。")
             result = _run(record, profile, bridge, progress, stop)
     except ClientError as exc:
         if record.key:
             provisioning = record.state.get("provision", {}).get("phase")
-            uncertain = record.state.get("pending") or provisioning in {"creating", "binding"}
+            uncertain = (
+                record.state.get("pending")
+                or record.state.get("graph_pending")
+                or provisioning in {"creating", "binding"}
+            )
             return record.save(str(exc), "unknown" if uncertain else "paused")
         raise
     # Keep the exact page available to the operator when waiting or when the
@@ -237,8 +262,8 @@ def _supplement(record, new_task):
     update = parse_request(asdict(new_task))
     if old.new_environment or "provision" in record.state or update.new_environment:
         raise ClientError("请先从原任务完成环境核对。补充资料时使用已创建的环境 ID。")
-    if record.state.get("pending") or old.mode == "check":
-        raise ClientError("仅查询或提交待核对的任务不能更新资料。")
+    if record.state.get("pending") or record.state.get("graph_pending") or old.mode == "check":
+        raise ClientError("仅查询或操作待核对的任务不能更新资料。")
     if (
         update.task_id != old.task_id
         or update.environment != old.environment
@@ -289,6 +314,7 @@ def run_batch(
     stop,
     *,
     hub=None,
+    expected_team: str | None = None,
     limit=1,
     usage=lambda running, queued, reason: None,
     monitor=None,
@@ -330,6 +356,11 @@ def run_batch(
     ]
     if not queue or stop():
         return []
+    # The selection belongs to this task, even if it waits or is resumed after a restart.
+    if expected_team:
+        for record in queue:
+            if record.task.environment:
+                record.state["team"] = expected_team
     progress("正在加密暂存本批次资料…")
     enqueue(queue)
 
@@ -386,26 +417,41 @@ def run_batch(
     return results
 
 
-def open_editor(root: Path, environment: str, *, ready=lambda _: None, stop=lambda: False):
+def open_editor(
+    root: Path, environment: str, *, expected_team: str = "", ready=lambda _: None, stop=lambda: False
+):
     """Run the authenticated draft bridge while its Automa dashboard is open."""
     import base64
 
     from .ads_inputs import editor_row, parse_json_tasks
 
+    def check_cancelled():
+        if stop():
+            raise ClientError("已取消打开 Automa 编辑器。")
+
+    check_cancelled()
     profile = _profile(root)
+    ready("正在核对管理员权限…")
     if ads_catalog.sync(root)["role"] != "admin":
         raise ClientError("只有管理员可打开开户编辑器。")
+    check_cancelled()
     hub = controller(root)
-    with ads_browser.session(hub, environment) as (bridge, hold):
+    ready("正在核对所选 HubStudio 环境和 Automa 扩展…")
+    with ads_browser.session(
+        hub, environment, expected_team=expected_team, check_cancelled=check_cancelled, progress=ready
+    ) as (bridge, hold):
+        check_cancelled()
+        ready("正在打开 Automa 编辑器…")
+        check_cancelled()
         editor = bridge.send("admin", environment=environment)["editor"]
         ready("已打开 Automa 编辑器。关闭编辑器窗口后结束调试会话。")
         while not stop() and storage.profile(root) == profile:
             received = bridge.send("take", editor=editor)
-            if received.get("closed"):
+            if received.get("closed") or stop():
                 return
             job = received.get("job")
             if not job:
-                time.sleep(0.35)
+                time.sleep(1)
                 continue
             connection_id = received["connectionId"]
             last_checked = 0.0
@@ -445,7 +491,7 @@ def open_editor(root: Path, environment: str, *, ready=lambda _: None, stop=lamb
                 if task.environment != environment:
                     raise ClientError("参数中的环境与当前调试环境不一致。")
                 with _exclusive(root, profile, task.task_id):
-                    record = _new(root, profile, task, job["graph"])
+                    record = _new(root, profile, task, job["graph"], expected_team=hold.group_code)
                     record.state["marker"] = hold.marker
                     result = _run(record, profile, bridge, notify, stopped)
                 reply = {"done": True, "message": result["message"]}

@@ -27,12 +27,12 @@
 
 ## Google Ads 工作流目录
 
-总控使用管理员网页会话和 CSRF 令牌执行发布操作。工作流定义见 [ads_catalog.py](ads_catalog.py)。发布端校验固定的手动触发器、六个业务节点、连线和审核间隔，按规范化定义生成摘要。任务输入、附件和预授权由成员本机保管。
+总控使用管理员网页会话和 CSRF 令牌执行发布操作。工作流定义见 [ads_catalog.py](ads_catalog.py)。旧格式校验固定的六个业务节点。`schemaVersion: 2` 校验手动触发器、支持的节点和动作以及从触发器出发的单条连线链，按连线顺序生成规范化定义和摘要。任务输入、附件和预授权由成员本机保管。
 
 - `GET /admin/workflows` 返回历史版本、默认版本和目录修订号。
 - `POST /admin/workflows/ads-onboarding/publish` 接收 `version`、`graph`、`expected_revision`。成功发布后新版本成为默认。
 - `POST /admin/workflows/ads-onboarding/{version}/activate` 通过 `expected_revision` 核对变更，支持回退。修订号冲突返回 409，客户端需重新核对。
-- 设备令牌通过 `GET /workflows/catalog` 获取身份、角色、修订号和默认版本。心跳返回 `workflow_revision`。通过 `GET /workflows/ads-onboarding/{version}` 按任务绑定版本取回定义，客户端校验摘要和节点后使用。
+- 设备令牌通过 `GET /workflows/catalog` 获取身份、角色、修订号和默认版本。支持新版画布的客户端发送 `schema_version=2`。旧客户端在新版画布激活后获取最近激活的兼容版本。心跳返回 `workflow_revision`。通过 `GET /workflows/ads-onboarding/{version}` 按任务绑定版本取回定义，客户端校验摘要和节点后使用。
 
 ## 任务监控
 

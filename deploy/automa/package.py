@@ -12,10 +12,12 @@ from pathlib import Path
 
 import httpx
 
+from contracts.ads_catalog import ADS_CONTROLS
+
 from . import guide
 
 VERSION = "1.29.12"
-REVISION = "0.3.1"
+REVISION = "0.3.2"
 NAME = "Auto Magic · Automa 本机预览"
 UPSTREAM = (
     f"https://github.com/AutomaApp/automa/releases/download/v{VERSION}/automa-chrome-v{VERSION}.zip"
@@ -191,6 +193,12 @@ def compile_source(root: Path):
     for name in ("ads-signup.js", "ads-signup-page.js"):
         shutil.copyfile(ROOT / "overlay" / name, tree / "src/content" / name)
     shutil.copyfile(ROOT / "overlay/ads-editor.js", tree / "src/service/renderer/ads-editor.js")
+    shutil.copyfile(
+        ROOT / "overlay/EditAdsStep.vue", tree / "src/components/newtab/workflow/edit/EditAdsStep.vue"
+    )
+    (tree / "src/utils/ads-actions.json").write_text(
+        json.dumps(ADS_CONTROLS, ensure_ascii=False, sort_keys=True), encoding="utf-8"
+    )
     npm = shutil.which("npm")
     node = shutil.which("node")
     if not npm or not node:
@@ -275,9 +283,12 @@ def build(output: Path = OUTPUT) -> Path:
             for source in entry.rglob("*") if entry.is_dir() else [entry]:
                 if source.is_file():
                     sources[source.relative_to(tree).as_posix()] = source.read_bytes()
+        source_suffixes = {".py", ".js", ".json", ".html", ".md", ".patch", ".txt", ".vue"}
         for p in ROOT.rglob("*"):
-            if p.is_file() and p.suffix in {".py", ".js", ".json", ".html", ".md", ".patch", ".txt"}:
+            if p.is_file() and p.suffix in source_suffixes:
                 sources["deploy/automa/" + p.relative_to(ROOT).as_posix()] = p.read_bytes()
+        for name in ("__init__.py", "ads_catalog.py"):
+            sources["contracts/" + name] = (ROOT.parents[1] / "contracts" / name).read_bytes()
         write_zip(output / f"auto-magic-preview-{REVISION}-source.zip", sources)
     return target
 

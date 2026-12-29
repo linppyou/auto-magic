@@ -34,8 +34,9 @@ def test_python_executor_owns_real_browser_socket_and_releases_profile(tmp_path)
             groups = {}
             context = None
 
-            def list_environments(self):
-                return {job.code: "测试环境"}
+            def authorize_environment(self, code, expected_team):
+                assert code == job.code
+                return expected_team
 
             def statuses(self, codes):
                 assert list(codes) == [job.code]

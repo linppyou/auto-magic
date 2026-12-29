@@ -1,6 +1,6 @@
 # Auto Magic · Automa 本机预览
 
-0.3.1 包含原有的内置表单预览、Gmail 和 Ads 节点，以及独立的 Google Ads 首次开户与验证流程。[运行说明](../../client/README.md#google-ads-开户与验证)包括授权、任务输入和审核续查。
+0.3.2 包含原有的内置表单预览、Gmail 和 Ads 节点，以及独立的 Google Ads 首次开户与验证流程。[运行说明](../../client/README.md#google-ads-开户与验证)包括授权、任务输入和审核续查。
 
 管理员通过客户端的「管理员调试」打开原生 Automa 编辑器，按执行按钮后选择本次参数，可用「导出发布文件」生成仅含节点和连线的工作流定义。初始定义为 [ads-onboarding.automa.json](extension/ads-onboarding.automa.json)。旧广告系列创建节点与首次开户入口分别执行。
 
@@ -39,8 +39,8 @@ uv run --no-sync python -m deploy.automa build
 
 | dist/automa/ 产物 | 用法 |
 | --- | --- |
-| auto-magic-preview-0.3.1.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
-| auto-magic-preview-0.3.1-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
+| auto-magic-preview-0.3.2.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
+| auto-magic-preview-0.3.2-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
 | *.zip.sha256 | 构建机生成的文件校验值。独立核对受信任构建结果，摘要本身不提供发布者身份认证 |
 | preview.automa.json、grouped.automa.json | 普通登记和分组登记的原生工作流。直接导入时使用本机回环测试页，客户端调用时改为扩展内置表单 |
 | ads-onboarding.automa.json | 供管理员编辑和手动发布的开户流程定义，不含任务资料 |
@@ -49,7 +49,7 @@ uv run --no-sync python -m deploy.automa build
 
 ## 桌面接入
 
-客户端从 [bundle.py](../../client/workflows/bundle.py) 读取受信任的版本与 SHA-256 摘要。源码调试读取 `dist/automa/auto-magic-preview-0.3.1.zip`，打包工具校验后将同一文件放入安装版。构建物有变动时需复核受信构建产物再更新固定摘要。
+客户端从 [bundle.py](../../client/workflows/bundle.py) 读取受信任的版本与 SHA-256 摘要。源码调试读取 `dist/automa/auto-magic-preview-0.3.2.zip`，打包工具校验后将同一文件放入安装版。构建物有变动时需复核受信构建产物再更新固定摘要。
 
 `preview.automa.json` 和 `grouped.automa.json` 分别定义普通、带分组的图。扩展入口 `overlay/desktop.js` 仅接收本机客户端的结构化值。扩展离屏页从包内取图，监听 Automa 终态，从绑定的标签页读回两个值及事件凭据。客户端使用本机 Chromium 调试连接，仅选择固定扩展的服务进程，没有开放接收网页命令的 HTTP 端口。连接逻辑使用 websocket-client，Playwright 仅供独立测试。
 
@@ -65,7 +65,7 @@ AM_TEST_AUTOMA=1 uv run --no-sync python -m pytest -q tests/test_workflows.py te
 
 ```powershell
 $environment = '2069996343'
-$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.3.1.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.3.2.zip -Algorithm SHA256).Hash.ToLowerInvariant()
 # 先将 $sha 与受信构建机的 .sha256 文件比对
 uv run --no-sync python -m deploy.automa hub --environment $environment --sha256 $sha --interactive
 ```

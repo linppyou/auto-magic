@@ -14,7 +14,17 @@ from filelock import FileLock, Timeout
 
 from .. import storage
 from ..storage import ClientError, Hold
-from .api import EnvironmentDetails, HubError, LocalAPI, Row, Status
+from .api import (
+    ENVIRONMENT_PAGE_SIZE,
+    EnvironmentDetails,
+    HubError,
+    LocalAPI,
+    Row,
+    Status,
+    check_refresh_cancelled,
+)
+from .api import EnvironmentPage as EnvironmentPage
+from .api import RefreshCancelled as RefreshCancelled
 
 
 def process_identity(pid: int | None, marker: str) -> float | None:
@@ -135,38 +145,159 @@ class Environments:
         self._ports.pop(hold.marker, None)
         storage.release(self.data_dir, hold)
 
-    def _load_names(self):
-        self._loaded = False
-        self.names = self.api.list_environments()
+    def _load_names(self, *, progress=None, cancel=None, preview=None, display_only=False):
+        self.names = self.api.list_environments(
+            progress=progress, cancel=cancel, preview=preview, display_only=display_only
+        )
         self._loaded = True
 
-    def refresh(self, *, reload=False, manual=False) -> list[Row]:
+    def refresh(
+        self,
+        *,
+        reload=False,
+        manual=False,
+        progress: Callable[[str], None] | None = None,
+        cancel: Callable[[], bool] | None = None,
+        preview: Callable[[list[Row]], None] | None = None,
+        display_only=False,
+        reconcile=True,
+    ) -> list[Row]:
         with self._control:
-            return self._refresh(reload=reload, manual=manual)
+            previous = self.names, self._loaded, self.api.groups, self.api.details
+            try:
+                return self._refresh(
+                    reload=reload,
+                    manual=manual,
+                    progress=progress,
+                    cancel=cancel,
+                    preview=preview,
+                    display_only=display_only,
+                    reconcile=reconcile,
+                )
+            except Exception:
+                # The GUI still displays the last successful snapshot. Keep its
+                # team binding for any exact operation queued during the refresh.
+                self.names, self._loaded, self.api.groups, self.api.details = previous
+                raise
 
-    def _refresh(self, *, reload: bool, manual: bool) -> list[Row]:
+    def _refresh(
+        self, *, reload, manual, progress, cancel, preview, display_only, reconcile
+    ) -> list[Row]:
+        check_refresh_cancelled(cancel)
         if reload or manual or not self._loaded:
-            self._load_names()
+            self._load_names(
+                progress=progress, cancel=cancel, preview=preview, display_only=display_only
+            )
         held = storage.holds(self.data_dir)
+        if progress is not None:
+            progress("正在读取 Hubstudio 浏览器状态…")
         # Waiting for Local API must not prevent login or an idle update.
-        statuses = self.api.statuses(self.names)
-        if not held:
-            return [self._classify(code, statuses[code], None, manual) for code in self.names]
+        if display_only:
+            statuses = self.api.display_statuses(self.names, held, cancel=cancel)
+        else:
+            statuses = self.api.statuses(self.names, cancel=cancel)
+        check_refresh_cancelled(cancel)
+        if not held or not reconcile:
+            return [
+                self._classify(code, statuses[code], held.get(code), manual, reconcile=reconcile)
+                for code in self.names
+            ]
         with storage.operation(self.data_dir):
             if storage.holds(self.data_dir) != held:
                 raise ClientError("环境占用已变化，请刷新后重试。")
             return [self._classify(code, statuses[code], held.get(code), manual) for code in self.names]
 
-    def _classify(self, code: str, status: Status, hold: Hold | None, manual: bool) -> Row:
-        name = self.names[code]
-        group = self.api.groups.get(code)
-        details = self.api.details.get(code, EnvironmentDetails())
+    def environment_page(
+        self,
+        page: int = 1,
+        *,
+        field: str = "name",
+        query: str = "",
+        group: str | None = None,
+        manual=False,
+        cancel: Callable[[], bool] | None = None,
+        reconcile=True,
+    ) -> EnvironmentPage:
+        """Read one authorized directory page without replacing whole-directory caches."""
+        with self._control:
+            result = self.api.environment_page(
+                page, field=field, query=query, group=group, cancel=cancel
+            )
+            return self._refresh_environment_page(
+                result, manual=manual, cancel=cancel, reconcile=reconcile
+            )
+
+    def refresh_environment_page(
+        self, result: EnvironmentPage, *, cancel: Callable[[], bool] | None = None, reconcile=True
+    ) -> EnvironmentPage:
+        """Refresh the visible page's browser states without re-querying its metadata."""
+        with self._control:
+            return self._refresh_environment_page(
+                result, manual=False, cancel=cancel, reconcile=reconcile
+            )
+
+    def _refresh_environment_page(self, result: EnvironmentPage, *, manual, cancel, reconcile):
+        check_refresh_cancelled(cancel)
+        if result.size != ENVIRONMENT_PAGE_SIZE or len(result.rows) > ENVIRONMENT_PAGE_SIZE:
+            raise ClientError("环境分页结果无效，请重新查找。")
+        stored = storage.holds(self.data_dir)
+        held = {row.code: stored.get(row.code) for row in result.rows}
+        statuses = self.api.statuses(held, cancel=cancel, expected_team=result.team)
+        check_refresh_cancelled(cancel)
+
+        def classify():
+            return replace(
+                result,
+                rows=[
+                    self._classify(
+                        row.code,
+                        statuses[row.code],
+                        held[row.code],
+                        manual,
+                        reconcile=reconcile,
+                        entry=row,
+                        expected_team=result.team,
+                    )
+                    for row in result.rows
+                ],
+            )
+
+        if not reconcile or not any(held.values()):
+            return classify()
+        with storage.operation(self.data_dir):
+            current = storage.holds(self.data_dir)
+            if any(current.get(code) != hold for code, hold in held.items()):
+                raise ClientError("环境占用已变化，请刷新后重试。")
+            return classify()
+
+    def _classify(
+        self,
+        code: str,
+        status: Status,
+        hold: Hold | None,
+        manual: bool,
+        *,
+        reconcile=True,
+        entry: Row | None = None,
+        expected_team: str | None = None,
+    ) -> Row:
+        name = entry.name if entry is not None else self.names.get(code, code)
+        group = self.api.groups.get(code, "") if expected_team is None else expected_team
+        details = (
+            entry.details if entry is not None else self.api.details.get(code, EnvironmentDetails())
+        )
 
         def row(state, reason, action=""):
-            return Row(code, name, state, reason, action, details)
+            return Row(
+                code, name, state, reason, action, details, team=group if entry is not None else ""
+            )
 
         if hold and group and hold.group_code and group != hold.group_code:
             return row("需检查", "请在 Hubstudio 切回原团队后刷新")
+        if hold and not reconcile:
+            if status.code == self.api.config.opened and status.pid and self._ours(hold, status):
+                return row("已打开", "环境由当前工作流保管")
+            return row("需检查", "环境由当前工作流保管，等待核对浏览器状态")
         if status.code == self.api.config.closed and not status.pid:
             if hold and (hold.state in ("OWNED", "CLOSING") or manual):
                 self._release(hold)
@@ -185,8 +316,43 @@ class Environments:
             return row("启动中" if status.code == "1" else "关闭中", "等待 Hubstudio 确认")
         return row("未知", "请在 Hubstudio 核实环境状态后刷新")
 
+    def refresh_hold(
+        self, code: str, *, expected_team: str = "", expected: Hold | None = None
+    ) -> Hold | None:
+        """Reconcile a single current task hold without loading the team directory."""
+        with self._control:
+            hold = storage.holds(self.data_dir).get(code)
+            if not hold:
+                return None
+            if expected is not None and expected != hold:
+                raise ClientError("环境占用已变化，请刷新后重试。")
+            if expected_team and hold.group_code and expected_team != hold.group_code:
+                raise ClientError("Hubstudio 团队已切换，请核实后刷新。")
+            self.api.groups[code] = self.api.authorize_environment(
+                code, hold.group_code or expected_team
+            )
+            status = self.api.statuses([code])[code]
+            with storage.operation(self.data_dir):
+                if storage.holds(self.data_dir).get(code) != hold:
+                    raise ClientError("环境占用已变化，请刷新后重试。")
+                self._classify(code, status, hold, False)
+                return storage.holds(self.data_dir).get(code)
+
+    def reconcile_offpage_holds(self, visible_codes: set[str]):
+        """Verify closed local browsers when their environments are on another page."""
+        for code, hold in storage.holds(self.data_dir).items():
+            if code in visible_codes or hold.state not in ("OWNED", "CLOSING"):
+                continue
+            if not hold.pid or psutil.pid_exists(hold.pid):
+                continue
+            try:
+                self.refresh_hold(code, expected_team=hold.group_code, expected=hold)
+            except ClientError:
+                # An off-page environment may belong to a different current team.
+                continue
+
     @contextmanager
-    def _authorized_operation(self, code: str, *, closing: bool):
+    def _authorized_operation(self, code: str, *, closing: bool, expected_team: str | None = None):
         # Fetch the current grant outside the lock. Recheck the hold and update
         # marker under the lock before making any request that changes state.
         with storage.operation(self.data_dir):
@@ -195,20 +361,18 @@ class Environments:
                 raise ClientError("无法确认本次启动的实例，已阻止关闭。")
             if not closing and hold:
                 raise ClientError("此环境已有占用记录，请先刷新。")
-        expected = hold.group_code if hold else self.api.groups.get(code)
-        self._load_names()
-        if code not in self.names:
-            raise ClientError("此环境未获授权，请检查权限后刷新。")
-        group = self.api.groups.get(code)
-        if expected and group and group != expected:
-            raise ClientError("Hubstudio 团队已切换，已取消操作。请核实后刷新。")
+        if hold:
+            expected = hold.group_code
+        else:
+            expected = self.api.groups.get(code, "") if expected_team is None else expected_team
+        self.api.groups[code] = self.api.authorize_environment(code, expected)
         with storage.operation(self.data_dir):
             if storage.holds(self.data_dir).get(code) != hold:
                 raise ClientError("环境占用已变化，请刷新后重试。")
             yield hold
 
-    def open(self, code: str) -> str:
-        hold, _ = self._open(code)
+    def open(self, code: str, *, expected_team: str | None = None) -> str:
+        hold, _ = self._open(code, expected_team=expected_team)
         return (
             "环境已打开。" if hold else "已发送打开请求，未能确认进程归属。请在 Hubstudio 核实并关闭。"
         )
@@ -219,6 +383,7 @@ class Environments:
         code: str,
         extension: Path,
         *,
+        expected_team: str | None = None,
         before_open: Callable[[], bool] = lambda: True,
         on_open: Callable[[], None] = lambda: None,
         on_close: Callable[[], None] = lambda: None,
@@ -234,7 +399,11 @@ class Environments:
         while True:
             try:
                 hold, port = self._open(
-                    code, extension=extension, before_open=before_open, on_open=on_open
+                    code,
+                    extension=extension,
+                    expected_team=expected_team,
+                    before_open=before_open,
+                    on_open=on_open,
                 )
                 break
             except _WaitForResources:
@@ -276,11 +445,12 @@ class Environments:
         code: str,
         *,
         extension: Path | None = None,
+        expected_team: str | None = None,
         before_open: Callable[[], bool] = lambda: True,
         on_open: Callable[[], None] = lambda: None,
     ) -> tuple[Hold | None, int | None]:
         root = self.data_dir
-        with self._control, self._authorized_operation(code, closing=False):
+        with self._control, self._authorized_operation(code, closing=False, expected_team=expected_team):
             hold = Hold(self.api.groups.get(code, ""), code, f"--auto-magic-instance={uuid4().hex}")
             storage.set_hold(root, hold)
             try:

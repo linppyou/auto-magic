@@ -51,11 +51,7 @@ def self_test(data_dir: Path) -> int:
         return 1
 
 
-def main() -> int:
-    # The fixed 1.0.0 updater only allows 60s. During self-test construct the
-    # same UI offscreen without waiting for a Windows display or a user session.
-    if "--self-test" in sys.argv:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+def create_application() -> QApplication:
     # Give the window and its launch shortcut one stable identity across upgrades.
     register_windows_identity()
     application = QApplication.instance() or QApplication(sys.argv)
@@ -65,6 +61,15 @@ def main() -> int:
     font = QFont()
     font.setFamilies(["Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Arial"])
     application.setFont(font)
+    return application
+
+
+def main() -> int:
+    # The fixed 1.0.0 updater only allows 60s. During self-test construct the
+    # same UI offscreen without waiting for a Windows display or a user session.
+    if "--self-test" in sys.argv:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    application = create_application()
     root = storage.client_dir()
     if "--self-test" in sys.argv:
         return self_test(root)

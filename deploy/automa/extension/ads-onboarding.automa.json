@@ -1,6 +1,6 @@
 {
   "name": "Google Ads 开户与验证",
-  "description": "选择首次开户、接续开户或仅检查状态。任务资料在运行时提供。",
+  "description": "双击节点编辑动作。按连线顺序执行，任务资料在试跑或正式运行时提供。",
   "version": "1.29.12",
   "extVersion": "1.29.12",
   "icon": "riGlobalLine",
@@ -31,6 +31,7 @@
         "data": {
           "description": "手动开始",
           "type": "manual",
+          "adsSchema": 2,
           "parameters": []
         }
       },

@@ -1,10 +1,12 @@
 """Admin-only Automa publication and immutable definitions for enrolled devices."""
 
-from fastapi import APIRouter, HTTPException
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
 
-from contracts.ads_catalog import WORKFLOW_ID, graph_digest, normalize_graph
+from contracts.ads_catalog import EDITABLE_SCHEMA, WORKFLOW_ID, graph_digest, normalize_graph
 from contracts.release import version_tuple
 
 from .auth import DB, Admin, Machine, Now
@@ -136,14 +138,35 @@ def activate(version: str, body: Activation, user: Admin, db: DB, now: Now):
     return _activate(db, head, item, user, now, body.expected_revision, "activate_workflow")
 
 
+def _legacy_default(db: DB) -> WorkflowVersion | None:
+    # Use activation order so an administrator's rollback remains the legacy default.
+    return db.scalar(
+        select(WorkflowVersion)
+        .join(Audit, Audit.changes["version"].as_string() == WorkflowVersion.version)
+        .where(
+            Audit.resource == WORKFLOW_ID,
+            Audit.action.in_(("publish_workflow", "activate_workflow")),
+            WorkflowVersion.workflow_id == WORKFLOW_ID,
+            WorkflowVersion.graph["schemaVersion"].as_integer().is_(None),
+        )
+        .order_by(Audit.id.desc())
+        .limit(1)
+    )
+
+
 @router.get("/workflows/catalog")
-def catalog(device: Machine, db: DB):
+def catalog(
+    device: Machine, db: DB, schema_version: Annotated[int, Query(ge=1, le=EDITABLE_SCHEMA)] = 1
+):
     head = db.get(WorkflowHead, WORKFLOW_ID)
+    active = _find(db, head.version) if head.version else None
+    if active and active.graph.get("schemaVersion", 1) > schema_version:
+        active = _legacy_default(db)
     return {
         "username": device.member,
         "role": db.get(Member, device.member).role,
         "revision": head.revision,
-        "items": [_info(_find(db, head.version))] if head.version else [],
+        "items": [_info(active)] if active else [],
     }
 
 

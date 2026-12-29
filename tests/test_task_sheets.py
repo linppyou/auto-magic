@@ -5,6 +5,7 @@ import time
 from threading import Event
 
 import pytest
+from conftest import mock_environment_pages
 from openpyxl import load_workbook
 
 from client import storage, workflows
@@ -76,7 +77,7 @@ def test_batch_controls_and_timeline(tmp_path, monkeypatch):
     storage.initialize(tmp_path)
     path = tmp_path / "sheet.xlsx"
     window = Window(tmp_path, preview=True)
-    monkeypatch.setattr(window.hub, "refresh", lambda **kw: [Row("123", "测试", "已关闭", "", "打开")])
+    mock_environment_pages(window, monkeypatch, lambda **kw: [Row("123", "测试", "已关闭", "", "打开")])
     monkeypatch.setattr(window.monitor, "read", lambda **kw: Sample(10, 5000, 8000))
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(path), "Excel"))
     monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(path), "Excel"))

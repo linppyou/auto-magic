@@ -14,30 +14,89 @@ type Version = {
   published_at: string
 }
 interface Catalog extends Page<Version> { current_version: string | null; revision: number }
+type NodeData = {
+  type?: string
+  intervalSeconds?: number
+  actions?: Record<string, string>
+  control?: string
+  label?: string
+}
+type ReleaseGraph = {
+  schemaVersion?: 2
+  nodes: { id: string; label: string; data: NodeData }[]
+  edges: { source: string; target: string; sourceHandle: string; targetHandle: string }[]
+}
 const { data, error, page, loading, refreshed, refresh } = useList<Version, Catalog>(() => '/admin/workflows')
 const selected = shallowRef<Version | 'new'>()
 const version = ref('')
 const busy = ref(false)
 const problem = ref('')
-const graph = shallowRef<ReturnType<typeof releaseGraph>>()
+const graph = shallowRef<ReleaseGraph>()
 const revision = ref(0)
 const interval = computed(() => graph.value?.nodes.find(node => node.label === 'ads-review')?.data.intervalSeconds)
 const labels = ['trigger', 'ads-target', 'ads-business', 'ads-settings', 'ads-billing', 'ads-verification', 'ads-review']
 
-// Only pass the executable topology and its fixed, public settings to the server.
-function releaseGraph(value: unknown) {
+// Only send executable topology and the public settings accepted by the workflow contract.
+function releaseGraph(value: unknown): ReleaseGraph {
   const invalid = () => new Error('请使用管理员编辑器导出的 Google Ads 开户工作流。')
   if (typeof value !== 'object' || !value) throw invalid()
   const source = 'drawflow' in value ? value.drawflow : value
   if (!source || typeof source !== 'object' || !('nodes' in source) || !('edges' in source)
-      || !Array.isArray(source.nodes) || !Array.isArray(source.edges)
-      || source.nodes.length !== labels.length || source.edges.length !== labels.length - 1) throw invalid()
+      || !Array.isArray(source.nodes) || !Array.isArray(source.edges)) throw invalid()
   const rawNodes = source.nodes
   const rawEdges = source.edges
+  // Native Automa files keep the schema marker on the trigger. The dedicated
+  // release export moves it to the graph, which takes precedence if present.
+  const trigger = rawNodes.find(node => node?.label === 'trigger')
+  const schema = 'schemaVersion' in source ? source.schemaVersion : trigger?.data?.adsSchema
+  if (schema !== undefined) {
+    if (schema !== 2 || rawNodes.length < 2 || rawNodes.length > 40
+        || rawEdges.length !== rawNodes.length - 1) throw invalid()
+    const nodes = rawNodes.map(node => {
+      if (typeof node?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(node.id)
+          || ![...labels, 'ads-action'].includes(node.label)) throw invalid()
+      const settings = node.data ?? {}
+      if (typeof settings !== 'object' || Array.isArray(settings) || settings.disableBlock) throw invalid()
+      const data: NodeData = {}
+      if (node.label === 'trigger') {
+        if (settings.type !== 'manual' || settings.parameters?.length) throw invalid()
+        data.type = 'manual'
+      } else if (node.label === 'ads-action') {
+        if (typeof settings.control !== 'string' || typeof (settings.label ?? '') !== 'string') throw invalid()
+        data.control = settings.control
+        data.label = settings.label ?? ''
+      } else {
+        if (node.label === 'ads-review') {
+          const seconds = settings.intervalSeconds ?? 15
+          if (!Number.isInteger(seconds) || seconds < 10 || seconds > 60) throw invalid()
+          data.intervalSeconds = seconds
+        }
+        if ('actions' in settings) {
+          if (!settings.actions || typeof settings.actions !== 'object' || Array.isArray(settings.actions)
+              || Object.values(settings.actions).some(name => typeof name !== 'string')) throw invalid()
+          data.actions = settings.actions as Record<string, string>
+        }
+      }
+      return { id: node.id as string, label: node.label as string, data }
+    })
+    const ids = new Set(nodes.map(node => node.id))
+    const triggers = nodes.filter(node => node.label === 'trigger')
+    if (ids.size !== nodes.length || triggers.length !== 1) throw invalid()
+    const edges = rawEdges.map(edge => {
+      const from: string = edge?.source
+      const to: string = edge?.target
+      if (!ids.has(from) || !ids.has(to) || edge.sourceHandle !== `${from}-output-1`
+          || edge.targetHandle !== `${to}-input-1`) throw invalid()
+      return { source: from, target: to, sourceHandle: edge.sourceHandle, targetHandle: edge.targetHandle }
+    })
+    return { schemaVersion: 2, nodes, edges }
+  }
+  if (rawNodes.length !== labels.length || rawEdges.length !== labels.length - 1
+      || rawNodes.some(node => node?.data?.actions !== undefined)) throw invalid()
   const nodes = labels.map(label => {
     const node = rawNodes.find(item => item?.label === label)
     if (typeof node?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(node.id) || node.data?.disableBlock) throw invalid()
-    const data: { type?: string; intervalSeconds?: number } = {}
+    const data: NodeData = {}
     if (label === 'trigger') {
       if (node.data?.type !== 'manual' || node.data?.parameters?.length) throw invalid()
       data.type = 'manual'
@@ -85,7 +144,7 @@ async function chooseFile(event: Event) {
   } catch {
     if (!stillSelected()) return
     input.value = ''
-    problem.value = '请检查文件格式、手动触发器和六个开户节点的连线。'
+    problem.value = '请检查工作流文件格式、手动触发器和节点连线。'
   }
 }
 
@@ -163,10 +222,13 @@ async function save() {
       <template v-if="selected === 'new'">
         <label>版本号<ElInput v-model.trim="version" size="large" placeholder="例如 1.0.0" maxlength="32" :disabled="busy" /></label>
         <label>Automa 发布文件<input type="file" accept=".json" :disabled="busy" @change="chooseFile" /></label>
-        <p v-if="graph" class="validated" role="status">6 个业务节点 · 每 {{ interval }} 秒查询审核状态</p>
-        <p>发布后全体成员自动同步，已开始的任务继续使用原版本。</p>
+        <p v-if="graph" class="validated" role="status">
+          {{ graph.nodes.length - 1 }} 个业务节点<span v-if="interval"> · 每 {{ interval }} 秒查询审核状态</span>
+        </p>
+        <p>发布后客户端自动同步，已开始的任务继续使用原版本。</p>
+        <p v-if="graph?.schemaVersion === 2">旧客户端只能使用上次启用的兼容版本。没有兼容版本时，需升级客户端后再创建任务。</p>
       </template>
-      <p v-else>将 {{ version }} 设为全体成员的新任务默认版本，原任务仍使用各自绑定的版本。</p>
+      <p v-else>将 {{ version }} 设为新任务的默认版本。旧客户端沿用最近启用的兼容版本，已有任务继续使用原版本。</p>
       <div v-if="problem" class="warning" role="alert">{{ problem }}</div>
     </div>
     <template #footer>

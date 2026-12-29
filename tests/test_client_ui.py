@@ -9,10 +9,21 @@ from datetime import datetime
 from threading import Event, current_thread, main_thread
 
 import pytest
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QLineEdit, QMessageBox, QPushButton
+from conftest import mock_environment_pages
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QInputDialog,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+)
 
 from client import reporting, storage, updater
+from client.hubstudio import RefreshCancelled
 from client.hubstudio.api import EnvironmentDetails, Row
+from client.storage import ClientError
 from client.ui import Window
 from client.version import APP_VERSION
 
@@ -78,7 +89,7 @@ def test_desktop_login_poll_and_manual_check(qt, tmp_path, monkeypatch):
     monkeypatch.setattr(reporting, "heartbeat", heartbeat)
     monkeypatch.setattr(updater, "check", check)
     monkeypatch.setattr(updater, "flush", lambda *a: None)
-    monkeypatch.setattr(window.hub, "refresh", loading)
+    mock_environment_pages(window, monkeypatch, loading)
     try:
         window.show()
         window.start()
@@ -126,7 +137,8 @@ def test_local_controls_with_no_account(qt, tmp_path, monkeypatch):
     opened, closed, requests = [], [], []
 
     def rows(**kwargs):
-        requests.append(kwargs)
+        assert kwargs["display_only"] is True
+        requests.append({key: kwargs[key] for key in ("manual", "reload")})
         return [
             Row("23", "测试环境", "已打开", "由本客户端打开", "关闭")
             if opened and not closed
@@ -134,8 +146,8 @@ def test_local_controls_with_no_account(qt, tmp_path, monkeypatch):
             Row("45", "禁用环境", "未知", "请在 Hubstudio 核实"),
         ]
 
-    monkeypatch.setattr(window.hub, "refresh", rows)
-    monkeypatch.setattr(window.hub, "open", lambda code: opened.append(code) or "打开成功")
+    mock_environment_pages(window, monkeypatch, rows)
+    monkeypatch.setattr(window.hub, "open", lambda code, **_: opened.append(code) or "打开成功")
     monkeypatch.setattr(window.hub, "close", lambda code: closed.append(code) or "关闭成功")
     try:
         window.show()
@@ -156,7 +168,8 @@ def test_local_controls_with_no_account(qt, tmp_path, monkeypatch):
             window.username,
             window.password,
         }
-        assert not window.findChildren(QCheckBox) and not window.findChildren(QComboBox)
+        assert not window.findChildren(QCheckBox)
+        assert window.findChildren(QComboBox) == [window.environment_query_field]
         assert window.table.rowCount() == 2
         assert not window.table.cellWidget(1, 4).findChild(QPushButton).isEnabled()
         assert not window.check_button.isEnabled()
@@ -169,6 +182,8 @@ def test_local_controls_with_no_account(qt, tmp_path, monkeypatch):
         settle(qt, window)
         assert closed == ["23"]
         window.search.setText("禁用")
+        window.search.returnPressed.emit()
+        settle(qt, window)
         assert window.table.rowCount() == 1
     finally:
         window.shutdown()
@@ -196,26 +211,44 @@ def test_environment_filters_match_details_and_bind_the_right_action(qt, tmp_pat
         ),
     ]
     opened = []
-    monkeypatch.setattr(window.hub, "refresh", lambda **kwargs: rows)
-    monkeypatch.setattr(window.hub, "open", lambda code: opened.append(code) or "已打开")
+    mock_environment_pages(window, monkeypatch, lambda **kwargs: rows, groups=("投放",))
+    monkeypatch.setattr(window.hub, "open", lambda code, **_: opened.append(code) or "已打开")
     try:
         window.show()
         window.start()
         settle(qt, window)
-        for term in ["投放", "567", "核对", "blue", "192.0.2"]:
+        for field, term in [
+            ("name", "共享"),
+            ("serial", "567"),
+            ("remark", "核对"),
+            ("ip", "192.0.2"),
+            ("id", "1002"),
+        ]:
+            window.environment_query_field.setCurrentIndex(
+                window.environment_query_field.findData(field)
+            )
             window.search.setText(term)
+            window.search.returnPressed.emit()
+            settle(qt, window)
             assert window.table.rows == rows[1:]
         window.search.clear()
+        window.environment_query_field.setCurrentIndex(0)
         group = next(a for a in window.group_filter.menu().actions() if a.data() == "投放")
         group.trigger()
+        window.search.returnPressed.emit()
+        settle(qt, window)
         assert window.table.rows == rows[1:]
         window.table.cellWidget(0, 4).findChild(QPushButton).click()
         settle(qt, window)
         assert opened == ["1002"]
         assert window.group_filter.value == "投放"
         window.search.setText("旧环境")
+        window.search.returnPressed.emit()
+        settle(qt, window)
         assert window.empty.isVisible() and not window.table.isVisible()
         window.group_filter.menu().actions()[0].trigger()
+        window.search.returnPressed.emit()
+        settle(qt, window)
         assert window.table.rows == rows[:1]
     finally:
         window.shutdown()
@@ -229,12 +262,12 @@ def test_reconnect_without_configuration_and_block_stale_controls(qt, tmp_path, 
     rows = [Row("123", "办公电脑", "已关闭", "可在本机打开", "打开")]
 
     def refresh(**kwargs):
-        calls.append(kwargs)
+        calls.append({key: kwargs[key] for key in ("manual", "reload")})
         if len(calls) in (1, 3):
             raise storage.ClientError("请打开并登录 Hubstudio。")
         return rows
 
-    monkeypatch.setattr(window.hub, "refresh", refresh)
+    mock_environment_pages(window, monkeypatch, refresh)
     try:
         window.show()
         window.start()
@@ -270,18 +303,18 @@ def test_poll_preserves_controls_scroll_and_rechecks_inflight_click(qt, tmp_path
     rows = [Row(str(i), f"办公环境 {i}", "已关闭", "可在本机打开", "打开") for i in range(46)]
 
     def refresh(**kwargs):
-        requests.append(kwargs)
+        requests.append({key: kwargs[key] for key in ("manual", "reload")})
         return list(rows)
 
-    monkeypatch.setattr(window.hub, "refresh", refresh)
-    monkeypatch.setattr(window.hub, "open", lambda code: opened.append(code) or "打开成功")
+    mock_environment_pages(window, monkeypatch, refresh)
+    monkeypatch.setattr(window.hub, "open", lambda code, **_: opened.append(code) or "打开成功")
     try:
         window.resize(1110, 740)
         window.show()
         window.start()
         settle(qt, window)
         table = window.table
-        assert table.rowCount() == 46
+        assert table.rowCount() == 20 and window.environment_page_label.text() == "第 1 / 3 页"
         scroll = table.verticalScrollBar()
         scroll.setValue(12)
         button = table.cellWidget(13, 4).findChild(QPushButton)
@@ -303,6 +336,329 @@ def test_poll_preserves_controls_scroll_and_rechecks_inflight_click(qt, tmp_path
         window.resize(800, 520)
         qt.processEvents()
         assert table.viewport().width() >= table.horizontalHeader().length()
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_cold_page_shows_progress_and_can_be_cancelled(qt, tmp_path, monkeypatch):
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    reading = Event()
+    calls = []
+
+    def refresh(**kwargs):
+        calls.append(kwargs["reload"])
+        reading.set()
+        deadline = time.monotonic() + 2
+        while not kwargs["cancel"]() and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert kwargs["cancel"]()
+        raise RefreshCancelled()
+
+    mock_environment_pages(window, monkeypatch, refresh)
+    try:
+        window.show()
+        window.start()
+        assert reading.wait(1)
+        qt.processEvents()
+        assert not window.table.rows and not window._rows
+        assert "第 1 页" in window.hub_note.text()
+        assert window.stop_refresh_button.isVisible()
+        window.stop_refresh_button.click()
+        settle(qt, window)
+        assert "已停止" in window.hub_note.text() and window.refresh_button.isEnabled()
+        assert not window.table.rows
+        window._poll()
+        assert calls == [True]
+        # Tasks lock the refresh button while running. Finishing a task should
+        # allow a manual refresh without silently restarting the cancelled poll.
+        window.refresh_button.setEnabled(False)
+        window._single = False
+        window._completed("workflow", [], "")
+        settle(qt, window)
+        assert window.refresh_button.isEnabled() and calls == [True]
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_environment_pager_and_search_request_server_pages(qt, tmp_path, monkeypatch):
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    rows = [Row(str(i), f"环境 {i}", "已关闭", "", "打开") for i in range(1, 43)]
+    mock_environment_pages(window, monkeypatch, lambda **_: rows)
+    requested = []
+    directory = window.hub.environment_page
+
+    def traced(page, **kwargs):
+        requested.append((page, kwargs["field"], kwargs["query"]))
+        return directory(page, **kwargs)
+
+    monkeypatch.setattr(window.hub, "environment_page", traced)
+    try:
+        window.show()
+        window.start()
+        settle(qt, window)
+        assert window.summary.text() == "42" and window.table.rows == rows[:20]
+        window.environment_next.click()
+        settle(qt, window)
+        assert window.environment_page_label.text() == "第 2 / 3 页"
+        assert window.table.rows == rows[20:40]
+        window.environment_next.click()
+        settle(qt, window)
+        assert window.table.rows == rows[40:] and not window.environment_next.isEnabled()
+        window.environment_query_field.setCurrentIndex(window.environment_query_field.findData("id"))
+        window.search.setText("42")
+        window.search.returnPressed.emit()
+        settle(qt, window)
+        assert window.environment_page_label.text() == "第 1 / 1 页"
+        assert window.summary.text() == "1" and window.table.rows == rows[-1:]
+        assert requested == [(1, "name", ""), (2, "name", ""), (3, "name", ""), (1, "id", "42")]
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_inflight_environment_query_cannot_replace_new_results(qt, tmp_path, monkeypatch):
+    from client.hubstudio import EnvironmentPage
+
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    started, finish = Event(), Event()
+    queries = []
+    old = Row("23", "旧环境", "已关闭", "", "打开")
+    new = Row("24", "新环境", "已关闭", "", "打开")
+
+    def directory(page, *, query, **_):
+        queries.append(query)
+        if query == "旧":
+            started.set()
+            assert finish.wait(2)
+            return EnvironmentPage([old], 1, page)
+        return EnvironmentPage([new], 1, page)
+
+    monkeypatch.setattr(window.hub, "environment_page", directory)
+    try:
+        window.show()
+        window.search.setText("旧")
+        window.search.returnPressed.emit()
+        assert started.wait(1)
+        window.search.setText("新")
+        window.search.returnPressed.emit()
+        finish.set()
+        settle(qt, window)
+        assert queries == ["旧", "新"] and window.table.rows == [new]
+    finally:
+        finish.set()
+        window.shutdown()
+        window.close()
+
+
+def test_pending_open_rejects_a_refreshed_row_from_another_team(qt, tmp_path, monkeypatch):
+    from client.hubstudio import EnvironmentPage
+
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    selected = Row("23", "测试环境", "已关闭", "", "打开", team="selected")
+    changed = replace(selected, team="other")
+    mock_environment_pages(window, monkeypatch, lambda **_: [selected])
+    opened = []
+    monkeypatch.setattr(window.hub, "open", lambda *a, **kw: opened.append(kw))
+    try:
+        window._refresh()
+        settle(qt, window)
+        # The worker finished fetching a new team before the queued click was handled.
+        window._pending_action = selected
+        result = EnvironmentPage([changed], 1, 1, changed.team), True, window._environment_query()
+        window._hub_finished("refresh", result, "")
+        settle(qt, window)
+        assert not opened and "状态已变化" in window.hub_note.text()
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_preview_binds_the_selected_team_before_launch(qt, tmp_path, monkeypatch):
+    from client import workflows
+    from client.ui import Page
+
+    storage.initialize(tmp_path)
+    window = Window(tmp_path, preview=True)
+    selected = Row("23", "测试环境", "已关闭", "", "打开", team="selected")
+    mock_environment_pages(window, monkeypatch, lambda **_: [])
+    (tmp_path / "manifest.json").write_text("{}")
+    monkeypatch.setattr(workflows.bundle, "prepare", lambda _: tmp_path)
+    window.hub.api.groups["23"] = "stale"
+    calls = []
+
+    def switched(path, body, **kwargs):
+        calls.append(path)
+        assert path == "env/list" and body["containerCodes"] == ["23"]
+        return {"list": [{"containerCode": "23", "groupCode": "stale"}], "total": 1}
+
+    monkeypatch.setattr(window.hub.api, "_request", switched)
+    try:
+        window.show_page(Page.PREVIEW)
+        settle(qt, window)
+        view = window.workflow
+        assert view.environment.select_row(selected)
+        view.key.setText("AM-0044")
+        view.name.setText("预览样例")
+        assert view.run.isEnabled() and "selected" not in str(view.request().payload())
+        view.run.click()
+        settle(qt, window)
+        assert "团队已切换" in view.details.text()
+        assert calls == ["env/list"] and not storage.holds(tmp_path)
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_row_action_interrupts_long_list_refresh_without_reloading_it_again(qt, tmp_path, monkeypatch):
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    refreshing = Event()
+    calls, opened = [], []
+    row = Row("23", "办公环境", "已关闭", "可在本机打开", "打开")
+
+    def refresh(**kwargs):
+        calls.append(kwargs["reload"])
+        if len(calls) == 2:
+            refreshing.set()
+            deadline = time.monotonic() + 2
+            while not kwargs["cancel"]() and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert kwargs["cancel"]()
+            raise RefreshCancelled()
+        return [row]
+
+    mock_environment_pages(window, monkeypatch, refresh)
+    monkeypatch.setattr(window.hub, "open", lambda code, **_: opened.append(code) or "打开成功")
+    try:
+        window.show()
+        window.start()
+        settle(qt, window)
+        window._next_list_load = 0
+        window._poll()
+        assert refreshing.wait(1)
+        window.table.cellWidget(0, 4).findChild(QPushButton).click()
+        assert "复核所选环境" in window.hub_note.text()
+        settle(qt, window)
+        assert opened == [row.code]
+        assert calls == [True, True, False]
+        assert window.hub_note.text() == "打开成功"
+    finally:
+        window.shutdown()
+        window.close()
+
+
+def test_open_and_close_by_id_with_unavailable_directory(qt, tmp_path, monkeypatch):
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    lists, actions = [], []
+    answers = iter([("23", False), ("23.5", True), (" 23 ", True), ("23", True)])
+
+    def refresh(**kwargs):
+        lists.append(kwargs["reload"])
+        raise ClientError("Hubstudio 请求超时")
+
+    def open_environment(code, *, expected_team):
+        actions.append(("open", code, expected_team))
+        return "环境已打开。"
+
+    def close_environment(code):
+        actions.append(("close", code))
+        return "环境已关闭。"
+
+    mock_environment_pages(window, monkeypatch, refresh)
+    monkeypatch.setattr(window.hub, "open", open_environment)
+    monkeypatch.setattr(window.hub, "close", close_environment)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_, **__: next(answers))
+    try:
+        window.show()
+        window._refresh()
+        settle(qt, window)
+        assert window.environment_id_button.isEnabled() and not window._hub_ready
+        window.open_environment_id.trigger()
+        assert not actions
+        window.open_environment_id.trigger()
+        assert not actions and "有效" in window.hub_note.text()
+        window.open_environment_id.trigger()
+        settle(qt, window)
+        assert window.hub_note.text() == "环境已打开。"
+        assert window.table.rowCount() == 0 and window.refresh_button.isEnabled()
+        window._poll()
+        window.close_environment_id.trigger()
+        settle(qt, window)
+        assert actions == [("open", "23", ""), ("close", "23")]
+        assert lists == [True] and window.hub_note.text() == "环境已关闭。"
+    finally:
+        window.shutdown()
+        window.close()
+
+
+@pytest.mark.parametrize("close_window", [False, True])
+def test_exact_id_operation_waits_for_cancelled_refresh(qt, tmp_path, monkeypatch, close_window):
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    refreshing = Event()
+    finish = Event()
+    opened = []
+
+    def refresh(**kwargs):
+        refreshing.set()
+        assert finish.wait(2) and kwargs["cancel"]()
+        raise ClientError("Hubstudio 请求超时")
+
+    mock_environment_pages(window, monkeypatch, refresh)
+    monkeypatch.setattr(window.hub, "open", lambda code, **_: opened.append(code) or "环境已打开。")
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_, **__: ("23", True))
+    try:
+        window.show()
+        window._refresh()
+        assert refreshing.wait(1)
+        assert window.environment_id_button.isEnabled()
+        window.open_environment_id.trigger()
+        assert not opened and window._refresh_cancel.is_set()
+        assert (
+            not window.environment_id_button.isEnabled() and not window.stop_refresh_button.isEnabled()
+        )
+        window.open_environment_id.trigger()
+        if close_window:
+            window.close()
+        finish.set()
+        settle(qt, window)
+        assert opened == ([] if close_window else ["23"])
+        assert window._id_action is None
+    finally:
+        finish.set()
+        window.shutdown()
+        window.close()
+
+
+def test_admin_editor_keeps_read_only_environment_refresh_available(qt, tmp_path, monkeypatch):
+    storage.initialize(tmp_path)
+    window = Window(tmp_path)
+    calls = []
+
+    def refresh(**kwargs):
+        calls.append(kwargs["reconcile"])
+        return []
+
+    mock_environment_pages(window, monkeypatch, refresh)
+    try:
+        window.show()
+        window._active.add("ads-editor")
+        window._render()
+        assert window.hub_lock_note.isVisible() and "结束调试" in window.hub_lock_note.text()
+        assert not window.environment_id_button.isEnabled()
+        window._refresh(manual=True)
+        window._active.discard("ads-editor")
+        settle(qt, window)
+        assert calls == [False]
+        assert not window.hub_lock_note.isVisible()
+        assert window.environment_id_button.isEnabled()
     finally:
         window.shutdown()
         window.close()
@@ -353,7 +709,7 @@ def test_password_failure_and_same_account_relogin(qt, tmp_path, monkeypatch):
     monkeypatch.setattr(updater, "check", lambda *args, **kwargs: "OK")
     monkeypatch.setattr(updater, "flush", lambda *args: None)
     window = Window(tmp_path)
-    monkeypatch.setattr(window.hub, "refresh", lambda **kw: [])
+    mock_environment_pages(window, monkeypatch, lambda **kw: [])
     try:
         window.show()
         window.start()
@@ -427,7 +783,7 @@ def test_logout_serializes_reporting_and_preserves_local_environment(qt, tmp_pat
     monkeypatch.setattr(updater, "check", check)
     monkeypatch.setattr(updater, "flush", lambda *args: None)
     window = Window(tmp_path)
-    monkeypatch.setattr(window.hub, "refresh", lambda **kw: [Row("29", "A", "已关闭", "可用", "打开")])
+    mock_environment_pages(window, monkeypatch, lambda **kw: [Row("29", "A", "已关闭", "可用", "打开")])
     try:
         window.show()
         window.start()
@@ -506,7 +862,9 @@ def test_switch_user_after_logout_and_failed_login(qt, tmp_path, monkeypatch):
     monkeypatch.setattr(updater, "check", check)
     monkeypatch.setattr(updater, "flush", lambda d, u, i, t: flushes.append((i, t)))
     window = Window(tmp_path)
-    monkeypatch.setattr(window.hub, "refresh", lambda **kw: [Row("3", "测试环境", "已关闭", "", "打开")])
+    mock_environment_pages(
+        window, monkeypatch, lambda **kw: [Row("3", "测试环境", "已关闭", "", "打开")]
+    )
     try:
         window.show()
         window.start()
@@ -580,7 +938,7 @@ def test_legacy_signed_out_profile_allows_another_account(qt, tmp_path, monkeypa
     monkeypatch.setattr(updater, "check", lambda *a, **kw: "OK")
     monkeypatch.setattr(updater, "flush", lambda *args: None)
     window = Window(tmp_path)
-    monkeypatch.setattr(window.hub, "refresh", lambda **kw: [])
+    mock_environment_pages(window, monkeypatch, lambda **kw: [])
     try:
         window.show()
         window.start()

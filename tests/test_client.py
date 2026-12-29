@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -11,8 +12,8 @@ import pytest
 from filelock import FileLock
 
 from client import hubstudio, reporting, storage
-from client.hubstudio import Environments
-from client.hubstudio.api import HubError, RateLimited
+from client.hubstudio import Environments, RefreshCancelled
+from client.hubstudio.api import HubError, HubReadTimeout, RateLimited
 from client.storage import ClientError, HubSettings, vault
 
 
@@ -61,8 +62,22 @@ class FakeHub:
         if endpoint == "list":
             assert request.url.path == "/api/v1/env/list"
             assert request.extensions["timeout"]["read"] == 30
-            assert set(payload) == {"current", "size"} and payload["size"] == 200
-            data = {"list": self.pages[payload["current"] - 1], "total": sum(map(len, self.pages))}
+            if "containerCodes" in payload:
+                assert payload["current"] == 1 and payload["size"] == 5
+                [code] = payload["containerCodes"]
+                rows = [row for page in self.pages for row in page if str(row["containerCode"]) == code]
+                data = {"list": rows, "total": len(rows)}
+            else:
+                assert set(payload) == {"current", "size"}
+                page, size = payload["current"], payload["size"]
+                assert size in {50, 100, 200}
+                if size == 200:
+                    rows = self.pages[page - 1]
+                else:
+                    rows = [row for entries in self.pages for row in entries][
+                        (page - 1) * size : page * size
+                    ]
+                data = {"list": rows, "total": sum(map(len, self.pages))}
         elif endpoint == "all-browser-status":
             assert all(isinstance(code, str) for code in payload["containerCodes"])
             data = {
@@ -98,6 +113,48 @@ def hub(data, monkeypatch):
         lambda pid, marker: 101.0 if pid == 111 and marker == fake.marker else None,
     )
     return controller, fake
+
+
+def test_admin_editor_revalidates_only_selected_environment(hub, tmp_path):
+    controller, api = hub
+
+    def targeted(request, endpoint, payload):
+        if endpoint == "list":
+            assert payload == {"current": 1, "size": 5, "containerCodes": ["23"]}
+            return httpx.Response(
+                200, json={"code": 0, "data": {"list": [{"containerCode": 23, "groupCode": "team"}]}}
+            )
+
+    api.hook = targeted
+    hold, port = controller._open("23", extension=tmp_path, expected_team="team")
+    assert port == 1234
+    assert hold.group_code == "team"
+    assert api.calls == ["list", "all-browser-status", "start", "all-browser-status"]
+    assert not controller.names
+
+
+@pytest.mark.parametrize(
+    "rows, total, error",
+    [
+        ([], 0, "权限"),
+        ([{"containerCode": 24}], 1, "权限"),
+        ([{"containerCode": 23}, {"containerCode": 23}], 2, "权限"),
+        ([{"containerCode": 23}], 2, "完整"),
+        ([{"containerCode": 23, "groupCode": "different"}], 1, "团队"),
+    ],
+)
+def test_admin_editor_blocks_unconfirmed_environment(hub, data, rows, total, error):
+    controller, api = hub
+
+    def targeted(request, endpoint, payload):
+        assert endpoint == "list"
+        return httpx.Response(200, json={"code": 0, "data": {"list": rows, "total": total}})
+
+    api.hook = targeted
+    with pytest.raises(ClientError, match=error):
+        controller._open("23", extension=data, expected_team="team")
+    assert api.calls == ["list"]
+    assert not storage.holds(data)
 
 
 def test_authorization_open_close_and_persistence(hub, data):
@@ -255,6 +312,413 @@ def test_current_team_pagination_and_bulk_status(hub):
         controller.refresh(reload=True)
 
 
+def test_environment_page_queries_twenty_and_keeps_whole_directory_separate(hub):
+    controller, api = hub
+    api.pages[0][0]["groupCode"] = "previous-team"
+    controller.refresh()
+    list_requests = []
+    status_requests = []
+
+    def query_page(request, endpoint, body):
+        if endpoint == "list":
+            list_requests.append(body)
+            data = {
+                "list": [
+                    {
+                        "containerCode": 23,
+                        "containerName": "Selected",
+                        "tagName": "Design",
+                        "groupCode": "current-team",
+                        "proxyPassword": "private",
+                    }
+                ],
+                "total": 21,
+            }
+        else:
+            assert endpoint == "all-browser-status"
+            status_requests.append(body)
+            data = {
+                "groupCode": "current-team",
+                "containers": [{"containerCode": 23, "status": api.state}],
+            }
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    api.hook = query_page
+    result = controller.environment_page(2, field="name", query=" Selected ", group="Design")
+    assert (result.page, result.size, result.total, result.team) == (2, 20, 21, "current-team")
+    [row] = result.rows
+    assert (row.name, row.action, row.team) == ("Selected", "打开", "current-team")
+    assert row.details.group == "Design" and not hasattr(row.details, "proxyPassword")
+    assert controller.names == {"23": "可用环境"}
+    assert controller.api.groups == {"23": "previous-team"}
+    assert not controller.api.details["23"].group
+
+    api.state = 0
+    updated = controller.refresh_environment_page(result)
+    assert updated.rows[0].state == "使用中" and not updated.rows[0].action
+    assert result.rows[0].action == "打开"
+    assert list_requests == [
+        {"current": 2, "size": 20, "containerName": "Selected", "tagNames": ["Design"]}
+    ]
+    assert status_requests == [{"containerCodes": ["23"]}, {"containerCodes": ["23"]}]
+
+
+@pytest.mark.parametrize(
+    "field, query, expected",
+    [
+        ("id", "23", {"containerCodes": ["23"]}),
+        ("serial", "0042", {"serialNumbers": [42]}),
+        ("remark", "demo", {"remark": "demo"}),
+        ("ip", "192.0.2.1", {"ipAddress": "192.0.2.1"}),
+    ],
+)
+def test_environment_page_sends_documented_server_filters(hub, field, query, expected):
+    controller, api = hub
+
+    def filtered(request, endpoint, body):
+        if endpoint == "list":
+            assert body == {"current": 1, "size": 20, **expected}
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [{"containerCode": 23, "serialNumber": 42}],
+                        "total": 1,
+                    },
+                },
+            )
+
+    api.hook = filtered
+    assert [row.code for row in controller.environment_page(field=field, query=query).rows] == ["23"]
+    assert api.calls == ["list", "all-browser-status"]
+    assert not controller.names and not controller.api.groups and not controller.api.details
+
+
+@pytest.mark.parametrize("invalid", ["duplicates", "team", "total", "exact id"])
+def test_invalid_environment_page_never_queries_status(hub, invalid):
+    controller, api = hub
+    rows = [{"containerCode": 23, "groupCode": "one"}]
+    query = {}
+    total = 1
+    if invalid == "duplicates":
+        rows.append(rows[0].copy())
+        total = 2
+    elif invalid == "team":
+        rows.append({"containerCode": 24, "groupCode": "two"})
+        total = 2
+    elif invalid == "total":
+        total = 2
+    else:
+        query = {"field": "id", "query": "24"}
+
+    api.hook = lambda *_: httpx.Response(200, json={"code": 0, "data": {"list": rows, "total": total}})
+    with pytest.raises(HubError):
+        controller.environment_page(**query)
+    assert api.calls == ["list"] and not controller.names
+
+
+def test_manual_page_refresh_reconciles_visible_holds_only(hub, data):
+    controller, api = hub
+    visible = storage.Hold("", "23", "visible", "CHECK")
+    hidden = storage.Hold("", "24", "hidden", "CHECK")
+    storage.set_hold(data, visible)
+    storage.set_hold(data, hidden)
+
+    def page(request, endpoint, body):
+        if endpoint == "list":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [{"containerCode": 23}],
+                        "total": 1,
+                    },
+                },
+            )
+        assert body == {"containerCodes": ["23"]}
+
+    api.hook = page
+    assert controller.environment_page(reconcile=False).rows[0].action == ""
+    assert storage.holds(data) == {"23": visible, "24": hidden}
+    assert controller.environment_page(manual=True).rows[0].action == "打开"
+    assert storage.holds(data) == {"24": hidden}
+
+
+def test_preview_emits_progressive_read_only_rows_before_installing_catalog(hub):
+    controller, api = hub
+    messages = []
+    previews = []
+    api.pages = [
+        [{"containerCode": item} for item in range(1, 201)],
+        [{"containerCode": 201}],
+    ]
+
+    def preview(rows):
+        assert all(row.state == "待核对" and not row.action for row in rows)
+        assert not controller.names and not controller.api.details
+        previews.append(rows)
+
+    final = controller.refresh(progress=messages.append, preview=preview)
+    assert [len(rows) for rows in previews] == [200, 201]
+    assert [row.code for row in final] == list(map(str, range(1, 202)))
+    assert all(row.action == "打开" for row in final)
+    assert "2/2 页" in messages[-2] and "浏览器状态" in messages[-1]
+
+
+def test_cancelled_refresh_keeps_last_complete_catalog(hub):
+    controller, api = hub
+    [previous] = controller.refresh()
+    api.calls.clear()
+    api.pages = [
+        [{"containerCode": item} for item in range(1, 201)],
+        [{"containerCode": 201}],
+    ]
+    cancelled = Event()
+
+    def progress(message):
+        if "2/2 页" in message:
+            cancelled.set()
+
+    with pytest.raises(RefreshCancelled):
+        controller.refresh(reload=True, progress=progress, cancel=cancelled.is_set)
+    assert api.calls == ["list"]
+    assert list(controller.api.details) == [previous.code]
+    assert controller.refresh() == [previous]
+
+
+def test_list_read_timeout_resumes_at_aligned_offset_without_restart(hub):
+    controller, api = hub
+    attempted = []
+    progress = []
+    previews = []
+
+    def list_page(request, endpoint, body):
+        if endpoint != "list":
+            return None
+        page, size = body["current"], body["size"]
+        attempted.append((page, size))
+        assert request.extensions["timeout"]["read"] == 30
+        if (page, size) in {(2, 200), (3, 100)}:
+            raise httpx.ReadTimeout("not surfaced", request=request)
+        offset = (page - 1) * size
+        rows = [{"containerCode": index + 1} for index in range(offset, min(350, offset + size))]
+        return httpx.Response(200, json={"code": 0, "data": {"list": rows, "total": 350}})
+
+    api.hook = list_page
+    rows = controller.refresh(progress=progress.append, preview=previews.append)
+    assert attempted == [(1, 200), (2, 200), (3, 100), (5, 50), (6, 50), (7, 50)]
+    assert [len(page) for page in previews] == [200, 250, 300, 350]
+    assert [row.code for row in rows] == list(map(str, range(1, 351)))
+    assert any(
+        "超时" in message and "每页 50 条" in message and "已读取 200" in message for message in progress
+    )
+
+
+def test_display_starts_at_100_and_retries_minimum_size_once(hub):
+    controller, api = hub
+    attempted = []
+
+    def initial(request, endpoint, body):
+        if endpoint == "list":
+            attempted.append((body["current"], body["size"]))
+            if len(attempted) <= 2:
+                raise httpx.ReadTimeout("not surfaced", request=request)
+        elif endpoint == "all-browser-status" and not body:
+            return httpx.Response(200, json={"code": 0, "data": {"containers": []}})
+
+    api.hook = initial
+    [row] = controller.refresh(display_only=True)
+    assert row.code == "23" and attempted == [(1, 100), (1, 50), (1, 50)]
+
+
+def test_legacy_irregular_page_cannot_change_size_after_read_timeout(hub):
+    controller, api = hub
+    api.pages.append([{"containerCode": 24}])
+    attempted = []
+
+    def irregular(request, endpoint, body):
+        if endpoint == "list":
+            attempted.append((body["current"], body["size"]))
+            if len(attempted) == 2:
+                raise httpx.ReadTimeout("not surfaced", request=request)
+
+    api.hook = irregular
+    assert [row.code for row in controller.refresh()] == ["23", "24"]
+    assert attempted == [(1, 200), (2, 200), (2, 200)]
+
+
+@pytest.mark.parametrize("cancel_retry", [False, True])
+def test_failed_or_cancelled_timeout_retry_keeps_cached_display(hub, cancel_retry):
+    controller, api = hub
+    [previous] = controller.refresh()
+    api.calls.clear()
+    cancelled = Event()
+
+    def timeout(request, endpoint, body):
+        assert endpoint == "list"
+        if cancel_retry:
+            cancelled.set()
+        raise httpx.ReadTimeout("sensitive transport error", request=request)
+
+    api.hook = timeout
+    with pytest.raises(RefreshCancelled if cancel_retry else HubReadTimeout) as error:
+        controller.refresh(reload=True, display_only=True, cancel=cancelled.is_set)
+    assert "sensitive" not in str(error.value)
+    assert api.calls == ["list"] * (1 if cancel_retry else 3)
+    assert controller.names == {previous.code: previous.name}
+
+
+def test_resized_page_rechecks_total_before_committing_catalog(hub):
+    controller, api = hub
+    [previous] = controller.refresh()
+
+    def changed_total(request, endpoint, body):
+        assert endpoint == "list"
+        if body["current"] == 1:
+            rows = [{"containerCode": code} for code in range(1, 201)]
+            return httpx.Response(200, json={"code": 0, "data": {"list": rows, "total": 201}})
+        if body["size"] == 200:
+            raise httpx.ReadTimeout("not surfaced", request=request)
+        assert (body["current"], body["size"]) == (3, 100)
+        return httpx.Response(200, json={"code": 0, "data": {"list": [], "total": 200}})
+
+    api.hook = changed_total
+    with pytest.raises(HubError, match="分页总数变化"):
+        controller.refresh(reload=True)
+    assert controller.names == {previous.code: previous.name}
+
+
+def test_cancellation_after_directory_fetch_keeps_displayed_team_binding(hub):
+    controller, api = hub
+    api.pages[0][0]["groupCode"] = "previous-team"
+    [previous] = controller.refresh()
+    api.pages[0][0]["groupCode"] = "new-team"
+    cancelled = Event()
+
+    def progress(message):
+        if "浏览器状态" in message:
+            cancelled.set()
+
+    with pytest.raises(RefreshCancelled):
+        controller.refresh(reload=True, progress=progress, cancel=cancelled.is_set)
+    assert controller.api.groups[previous.code] == "previous-team"
+
+
+@pytest.mark.parametrize("invalid", ["team", "total", "missing page"])
+def test_incomplete_or_cross_team_refresh_keeps_complete_catalog(hub, invalid):
+    controller, api = hub
+    [previous] = controller.refresh()
+
+    def broken_page(request, endpoint, body):
+        assert endpoint == "list"
+        if body["current"] == 1:
+            rows = [{"containerCode": item} for item in range(1, 201)]
+            data = {"list": rows, "total": 201, "groupCode": "old-team"}
+        else:
+            data = {"list": [{"containerCode": 201}], "total": 201, "groupCode": "old-team"}
+            if invalid == "team":
+                data["groupCode"] = "new-team"
+            elif invalid == "total":
+                data["total"] = 200
+            else:
+                data["list"] = []
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    api.hook = broken_page
+    with pytest.raises(HubError, match="分页|团队"):
+        controller.refresh(reload=True)
+    assert list(controller.api.details) == [previous.code]
+    assert list(controller.names) == [previous.code]
+
+
+def test_display_snapshot_uses_exact_status_for_held_environment(hub, data):
+    controller, api = hub
+    api.pages[0].append({"containerCode": 24, "containerName": "外部环境"})
+    controller.open("23")
+    api.calls.clear()
+    bodies = []
+
+    def display(request, endpoint, body):
+        if endpoint == "all-browser-status":
+            bodies.append(body)
+            if not body:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {"containers": [{"containerCode": 24, "status": 0}]},
+                    },
+                )
+
+    api.hook = display
+    rows = controller.refresh(display_only=True)
+    assert [(row.code, row.state) for row in rows] == [("23", "已打开"), ("24", "使用中")]
+    assert bodies == [{}, {"containerCodes": ["23"]}]
+    assert storage.holds(data)["23"].state == "OWNED"
+
+
+def test_display_observer_cannot_modify_foreign_worker_hold(hub, data, monkeypatch):
+    controller, api = hub
+    controller.open("23")
+    hold = storage.holds(data)["23"]
+    api.pid = None
+
+    def no_port_lookup(*args):
+        pytest.fail("GUI observer has no authority to query the workflow's port")
+
+    monkeypatch.setattr(hubstudio, "local_listener", no_port_lookup)
+    [row] = controller.refresh(reconcile=False)
+    assert row.state == "需检查" and not row.action
+    assert storage.holds(data)["23"] == hold
+    api.state = 3
+    controller.refresh(manual=True, reconcile=False)
+    assert storage.holds(data)["23"] == hold
+
+
+def test_single_hold_reconciliation_never_loads_full_directory(hub, data):
+    controller, api = hub
+    controller.open("23")
+    api.calls.clear()
+    api.state, api.pid = 3, None
+    assert controller.refresh_hold("23") is None
+    assert api.calls == ["list", "all-browser-status"]
+    assert not storage.holds(data)
+
+
+def test_unusable_open_snapshot_falls_back_to_targeted_status(hub):
+    controller, api = hub
+    bodies = []
+
+    def display(request, endpoint, body):
+        if endpoint == "all-browser-status":
+            bodies.append(body)
+            if not body:
+                return httpx.Response(400)
+
+    api.hook = display
+    [row] = controller.refresh(display_only=True)
+    assert row.state == "已关闭"
+    assert bodies == [{}, {"containerCodes": ["23"]}]
+
+
+def test_empty_open_snapshot_cannot_confirm_closed_rows_from_different_team(hub):
+    controller, api = hub
+    api.pages[0][0]["groupCode"] = "team-one"
+
+    def switched(request, endpoint, body):
+        if endpoint == "all-browser-status":
+            assert not body
+            return httpx.Response(
+                200, json={"code": 0, "data": {"containers": [], "groupCode": "team-two"}}
+            )
+
+    api.hook = switched
+    with pytest.raises(HubError, match="团队已切换"):
+        controller.refresh(display_only=True)
+
+
 def test_hub_metadata_follows_the_visible_page_without_storing_private_fields(hub, data):
     controller, api = hub
     item = api.pages[0][0]
@@ -311,7 +775,7 @@ def test_current_login_supersedes_stale_manual_settings(hub, data):
     assert controller.refresh() == rows
     assert api.calls.count("list") == 2
     api.pages = [[]]
-    with pytest.raises(ClientError, match="未获授权"):
+    with pytest.raises(ClientError, match="权限"):
         controller.open("23")
     assert "start" not in api.calls and storage.is_idle(data)
     assert controller.refresh(reload=True) == []
@@ -326,7 +790,7 @@ def test_discovery_timeout_can_retry_and_does_not_lock_login(hub, data):
         if endpoint == "list":
             with storage.operation(data):
                 if len(api.calls) == 1:
-                    raise httpx.ReadTimeout("redacted", request=request)
+                    raise httpx.ConnectTimeout("redacted", request=request)
         elif endpoint == "all-browser-status" and not storage.holds(data):
             with storage.operation(data):
                 pass
@@ -385,6 +849,18 @@ def test_team_change_cannot_release_or_close_an_unrelated_environment(hub, data)
     row = controller.refresh(manual=True)[0]
     assert row.state == "需检查" and not row.action
     assert not storage.is_idle(data)
+
+
+def test_direct_open_uses_current_team_but_cached_row_keeps_team_binding(hub, data):
+    controller, api = hub
+    api.pages[0][0]["groupCode"] = "previous-team"
+    controller.refresh()
+    api.pages[0][0]["groupCode"] = "current-team"
+    with pytest.raises(ClientError, match="团队已切换"):
+        controller.open("23")
+    assert "start" not in api.calls
+    assert controller.open("23", expected_team="") == "环境已打开。"
+    assert storage.holds(data)["23"].group_code == "current-team"
 
 
 def test_real_process_identity_is_tied_to_marker():

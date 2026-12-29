@@ -19,6 +19,7 @@ test('管理员发布开户工作流与切换默认版本，成员只能使用',
   await mockAuth(page, 'admin')
   await page.route('**/api/v1/dashboard/devices**', route => route.fulfill({ json: list([]) }))
   const definition = JSON.parse(await readFile('../deploy/automa/extension/ads-onboarding.automa.json', 'utf8'))
+  delete definition.drawflow.nodes[0].data.adsSchema
   definition.globalData = 'local input'
   const version = { workflow_id: 'ads-onboarding', version: '1.0.0', digest: 'b'.repeat(64),
     published_at: new Date().toISOString(), published_by: 'xiaolin' }
@@ -35,6 +36,7 @@ test('管理员发布开户工作流与切换默认版本，成员只能使用',
     expect(input.expected_revision).toBe(revision)
     if (req.url().endsWith('/publish')) {
       expect(input.graph.nodes.map((n: { label: string }) => n.label)).toHaveLength(7)
+      expect(input.graph.schemaVersion).toBeUndefined()
       expect(JSON.stringify(input)).not.toContain('local input')
       expect(JSON.stringify(input)).not.toContain('description')
       active = input.version
@@ -63,6 +65,78 @@ test('管理员发布开户工作流与切换默认版本，成员只能使用',
   await expect(page.getByRole('button', { name: '设备列表' })).toBeVisible()
   await expect(page.getByRole('button', { name: '工作流', exact: true })).toHaveCount(0)
 })
+
+test('原生画布保留自定义动作，缺少格式标记时阻止静默降级', async ({ page }) => {
+  await mockAuth(page, 'admin')
+  await page.route('**/api/v1/dashboard/devices**', route => route.fulfill({ json: list([]) }))
+  const definition = JSON.parse(await readFile('../deploy/automa/extension/ads-onboarding.automa.json', 'utf8'))
+  const nodes = definition.drawflow.nodes
+  const actions = { 'business.next': 'Continue' }
+  nodes.find((node: { label: string }) => node.label === 'ads-business').data.actions = actions
+  let published = false
+  await page.route('**/api/v1/admin/workflows**', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: {
+      ...list([]), current_version: published ? '2.0.1' : null, revision: Number(published),
+    } })
+    const { graph } = route.request().postDataJSON()
+    expect(graph.schemaVersion).toBe(2)
+    expect(graph.nodes.find((node: { label: string }) => node.label === 'ads-business').data).toEqual({ actions })
+    expect(JSON.stringify(graph)).not.toContain('description')
+    published = true
+    return route.fulfill({ json: { revision: 1 } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '工作流', exact: true }).click()
+  await page.getByRole('button', { name: '发布工作流' }).click()
+  await page.getByPlaceholder('例如 1.0.0').fill('2.0.1')
+  const upload = (value: unknown) => page.locator('input[type=file]').setInputFiles({
+    name: 'ads-onboarding.automa.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(value)),
+  })
+  const unmarked = structuredClone(definition)
+  delete unmarked.drawflow.nodes[0].data.adsSchema
+  await upload(unmarked)
+  await expect(page.getByRole('alert')).toContainText('请检查工作流文件格式')
+  const publish = page.getByRole('button', { name: '发布给所有成员' })
+  await expect(publish).toBeDisabled()
+  await upload(definition)
+  await expect(page.getByText(/旧客户端只能使用/)).toBeVisible()
+  await publish.click()
+  await expect(page.getByText('当前版本 2.0.1')).toBeVisible()
+})
+
+test('发布可编辑工作流时保留动作定义和格式版本', async ({ page }) => {
+  await mockAuth(page, 'admin')
+  await page.route('**/api/v1/dashboard/devices**', route => route.fulfill({ json: list([]) }))
+  const graph = {
+    schemaVersion: 2,
+    nodes: [
+      { id: 'start', label: 'trigger', data: { type: 'manual' } },
+      { id: 'click', label: 'ads-action', data: { control: 'business.next', label: 'Continue' } },
+    ],
+    edges: [{ source: 'start', target: 'click', sourceHandle: 'start-output-1', targetHandle: 'click-input-1' }],
+  }
+  let published = false
+  await page.route('**/api/v1/admin/workflows**', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: {
+      ...list([]), current_version: published ? '2.0.0' : null, revision: Number(published),
+    } })
+    expect(route.request().postDataJSON()).toEqual({ expected_revision: 0, version: '2.0.0', graph })
+    published = true
+    return route.fulfill({ json: { revision: 1 } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '工作流', exact: true }).click()
+  await page.getByRole('button', { name: '发布工作流' }).click()
+  await page.getByPlaceholder('例如 1.0.0').fill('2.0.0')
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'ads-onboarding.automa.json', mimeType: 'application/json',
+    buffer: Buffer.from(JSON.stringify({ drawflow: graph, globalData: 'local input' })),
+  })
+  await expect(page.getByText('1 个业务节点')).toBeVisible()
+  await page.getByRole('button', { name: '发布给所有成员' }).click()
+  await expect(page.getByText('当前版本 2.0.0')).toBeVisible()
+})
+
 async function mockAuth(page: Page, role: 'admin' | 'member', signedIn = true) {
   await page.route('**/api/v1/dashboard/presence', route => route.fulfill({ status: 204 }))
   const user = { username: 'xiaolin', role, csrf_token: 'csrf-test' }

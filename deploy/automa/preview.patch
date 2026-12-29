@@ -575,7 +575,7 @@ diff --git a/src/service/renderer/RendererWorkflowService.js b/src/service/rende
  import { MessageListener } from '@/utils/message';
 +import { useDialog } from '@/composable/dialog';
 +import { normalizeWebsiteUrl } from '@/workflowEngine/ads-onboarding';
-+import { runAdsDraft } from './ads-editor';
++import { isAdsWorkflow, runAdsDraft } from './ads-editor';
  import { toRaw } from 'vue';
 +import { useToast } from 'vue-toastification';
 +
@@ -649,7 +649,7 @@ diff --git a/src/service/renderer/RendererWorkflowService.js b/src/service/rende
 +      const workflow = Object.fromEntries(
 +        Object.entries(workflowData).map(([key, value]) => [key, toRaw(value)])
 +      );
-+      if (workflow.drawflow?.nodes?.some(node => node.label === 'ads-target')) {
++      if (isAdsWorkflow(workflow)) {
 +        return await runAdsDraft(workflow);
 +      }
 +      const preparesAccount = workflow.drawflow?.nodes?.some(node => node.label === 'ads-business-onboarding');
@@ -746,7 +746,7 @@ diff --git a/src/components/newtab/workflows/WorkflowsLocalCard.vue b/src/compon
 diff --git a/src/utils/getSharedData.js b/src/utils/getSharedData.js
 --- a/src/utils/getSharedData.js
 +++ b/src/utils/getSharedData.js
-@@ -2,5 +2,87 @@
+@@ -2,5 +2,90 @@
  import { tasks } from './shared';
  
  export function getBlocks() {
@@ -758,11 +758,14 @@ diff --git a/src/utils/getSharedData.js b/src/utils/getSharedData.js
 +    'ads-billing': '设置付款资料与账单',
 +    'ads-verification': '处理标签与广告客户验证',
 +    'ads-review': '查询审核结果',
++    'ads-action': 'Ads 页面动作',
 +  };
 +  const visualSteps = Object.entries(signupBlocks).map(([label, name]) => [label, {
 +    name, description: name, icon: 'riGlobalLine', component: 'BlockBasic',
-+    category: 'browser', disableEdit: true, inputs: 1, outputs: 1, allowedInputs: true,
-+    maxConnection: 1, data: { description: name },
++    category: 'browser', editComponent: 'EditAdsStep', inputs: 1, outputs: 1, allowedInputs: true,
++    maxConnection: 1, data: { description: name,
++      ...(label === 'ads-action' ? { control: '', label: '' } : {}),
++    },
 +  }]);
 +  return {
 +    ...tasks,
@@ -835,3 +838,46 @@ diff --git a/src/utils/getSharedData.js b/src/utils/getSharedData.js
 +    },
 +  };
  }
+diff --git a/src/components/newtab/workflow/WorkflowEditBlock.vue b/src/components/newtab/workflow/WorkflowEditBlock.vue
+--- a/src/components/newtab/workflow/WorkflowEditBlock.vue
++++ b/src/components/newtab/workflow/WorkflowEditBlock.vue
+@@ -30,6 +30,7 @@
+         fullData: data.id === 'conditions' ? data : null,
+         editor: data.id === 'conditions' ? editor : null,
+         connections: data.id === 'wait-connections' ? data.connections : null,
++        ...(data.editComponent === 'EditAdsStep' ? { blockType: data.id } : {}),
+       }"
+     />
+   </div>
+diff --git a/src/newtab/pages/workflows/[id].vue b/src/newtab/pages/workflows/[id].vue
+--- a/src/newtab/pages/workflows/[id].vue
++++ b/src/newtab/pages/workflows/[id].vue
+@@ -19,7 +19,7 @@
+         :data="editState.blockData"
+         :workflow="workflow"
+         :editor="editor"
+-        @update="updateBlockData"
++        @update="updateEditedBlock"
+         @close="closeEditingCard"
+       />
+       <workflow-details-card
+@@ -591,5 +591,4 @@
+-const updateBlockData = debounce((data) => {
+-  console.log('🚀 ~ updateBlockData ~ data:', data);
++function updateBlockData(data) {
+   if (!haveEditAccess.value) return;
+   const node = editor.value.getNode.value(editState.blockData.blockId);
+   const dataCopy = JSON.parse(JSON.stringify(data));
+@@ -622,6 +621,11 @@
+   editState.blockData.data = data;
+   state.dataChanged = true;
+-}, 250);
++}
++const updateOtherBlockData = debounce(updateBlockData, 250);
++function updateEditedBlock(data) {
++  if (editState.blockData.editComponent === 'EditAdsStep') updateBlockData(data);
++  else updateOtherBlockData(data);
++}
+ const updateHostedWorkflow = throttle(async () => {
+   if (isTeamWorkflow) return;
+   if (!userStore.user || workflowPayload.isUpdating) return;

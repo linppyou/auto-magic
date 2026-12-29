@@ -1,32 +1,109 @@
 // Standalone editor dispatch. Task values live in this dialog and the authenticated
 // local executor, never in the workflow's globalData, variables or run history.
-const labels = ['trigger', 'ads-target', 'ads-business', 'ads-settings', 'ads-billing',
-  'ads-verification', 'ads-review'];
+import ADS_CONTROLS from '@/utils/ads-actions.json';
 
-function releaseGraph(flow, interval) {
-  const { nodes = [], edges = [] } = flow.drawflow || {};
-  const ordered = labels.map(label => nodes.find(node => node.label === label));
-  if (nodes.length !== labels.length || edges.length !== labels.length - 1
-      || ordered.some(node => !node || node.data?.disableBlock)
-      || ordered[0].data?.type !== 'manual' || ordered[0].data.parameters?.length
-      || new Set(ordered.map(n => n.id)).size !== ordered.length) {
-    throw Error('请依次连接手动触发器和六个开户节点。');
+const labels = ['trigger', 'ads-target', 'ads-business', 'ads-settings', 'ads-billing',
+  'ads-verification', 'ads-review', 'ads-action'];
+
+export function isAdsWorkflow(workflow) {
+  const nodes = workflow.drawflow?.nodes;
+  return workflow.id === 'auto-magic-ads-signup' || (Array.isArray(nodes) && nodes.some(node =>
+    (node?.label === 'trigger' && node.data?.adsSchema === 2)
+      || (node?.label !== 'trigger' && labels.includes(node?.label))));
+}
+
+function visibleLabel(value) {
+  if (typeof value !== 'string' || [...value].length > 100
+      || /[<>\p{C}\p{Z}]/u.test(value.replaceAll(' ', ''))) {
+    throw Error('控件名称最多 100 字，仅填写网页上可见的按钮或输入框名称。');
   }
-  const links = ordered.slice(1).map(({ id: target }, index) => {
-    const source = ordered[index].id;
-    const link = { source, target, sourceHandle: source + '-output-1', targetHandle: target + '-input-1' };
-    if (!edges.some(edge => Object.entries(link).every(([k, v]) => edge[k] === v))) {
-      throw Error('请核对节点顺序，首个节点应为「核对目标与任务模式」。');
+  return value.trim();
+}
+
+function releaseData(label, options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) || options.disableBlock) {
+    throw Error('请启用所有已连接的节点。');
+  }
+  if (label === 'ads-action') {
+    if (typeof options.control !== 'string' || !Object.hasOwn(ADS_CONTROLS, options.control)
+        || !ADS_CONTROLS[options.control].standalone) {
+      throw Error('请双击「Ads 页面动作」选择可独立执行的控件。');
     }
-    return link;
-  });
-  const steps = ordered.map(({ id, label }) => {
-    let data = {};
-    if (label === 'trigger') data = { type: 'manual' };
-    if (label === 'ads-review') data = { intervalSeconds: interval };
-    return { id, label, data };
-  });
-  return { nodes: steps, edges: links };
+    return { control: options.control, label: visibleLabel(options.label === undefined ? '' : options.label) };
+  }
+  const data = {};
+  if (label === 'trigger') {
+    if (options.type !== 'manual' || (options.parameters &&
+        (!Array.isArray(options.parameters) || options.parameters.length))) {
+      throw Error('请选择手动触发器。任务资料在试跑或正式运行时提供。');
+    }
+    data.type = 'manual';
+  }
+  if (label === 'ads-review') {
+    const interval = options.intervalSeconds === undefined ? 15 : options.intervalSeconds;
+    if (!Number.isInteger(interval) || interval < 10 || interval > 60) {
+      throw Error('请在「查询审核结果」节点填写 10–60 秒的查询间隔。');
+    }
+    data.intervalSeconds = interval;
+  }
+  const overrides = options.actions === undefined ? {} : options.actions;
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+    throw Error('请核对节点动作。');
+  }
+  const actions = {};
+  for (const [control, value] of Object.entries(overrides)) {
+    if (!Object.hasOwn(ADS_CONTROLS, control) || ADS_CONTROLS[control].node !== label) {
+      throw Error('工作流包含不属于当前节点的动作。');
+    }
+    const text = visibleLabel(value);
+    if (text) actions[control] = text;
+  }
+  return Object.keys(actions).length ? { ...data, actions } : data;
+}
+
+export function releaseGraph(flow) {
+  const { nodes = [], edges = [] } = flow.drawflow || {};
+  if (!Array.isArray(nodes) || nodes.length < 2 || nodes.length > 40
+      || !Array.isArray(edges) || edges.length !== nodes.length - 1) {
+    throw Error('请将手动触发器与 1–39 个 Ads 节点连接成一条路径。');
+  }
+  const byId = new Map();
+  const byLabel = new Map();
+  for (const node of nodes) {
+    if (!node || typeof node.id !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(node.id)
+        || !labels.includes(node.label) || byId.has(node.id)
+        || (node.label !== 'ads-action' && byLabel.has(node.label))) {
+      throw Error('请检查节点类型和重复节点。');
+    }
+    const { id, label } = node;
+    byId.set(id, { id, label, data: releaseData(label, node.data === undefined ? {} : node.data) });
+    byLabel.set(label, id);
+  }
+
+  const connectionError = () => Error('请从手动触发器开始依次连接节点，每个节点只接入和接出一次。');
+  const trigger = byLabel.get('trigger');
+  const next = new Map();
+  const incoming = new Set();
+  if (!trigger) throw connectionError();
+  for (const edge of edges) {
+    const { source, target, sourceHandle, targetHandle } = edge || {};
+    if (!byId.has(source) || !byId.has(target) || source === target || target === trigger || next.has(source)
+        || incoming.has(target) || sourceHandle !== `${source}-output-1`
+        || targetHandle !== `${target}-input-1`) throw connectionError();
+    next.set(source, { source, target, sourceHandle, targetHandle });
+    incoming.add(target);
+  }
+  const steps = [];
+  const links = [];
+  let id = trigger;
+  while (id) {
+    steps.push(byId.get(id));
+    const edge = next.get(id);
+    if (edge) links.push(edge);
+    id = edge?.target;
+  }
+  if (steps.length !== nodes.length) throw connectionError();
+  return { schemaVersion: 2, nodes: steps, edges: links };
 }
 
 const billing = [
@@ -79,8 +156,7 @@ function panel() {
     '</style><form autocomplete="off"><div class="row"><h2>Google Ads · 调试工作流</h2>' +
     '<button type="button" id="am-close">关闭</button></div>' +
     '<div class="grid"><label>参数来源<select name="source"><option value="form">填写表单</option>' +
-    '<option value="json">JSON</option><option value="excel">Excel 单行</option></select></label>' +
-    '<label>审核查询间隔（秒）<input name="interval" type="number" min="10" max="60" required value="15"></label></div>' +
+    '<option value="json">JSON</option><option value="excel">Excel 单行</option></select></label></div>' +
     '<section id="am-input"><div class="grid"><label>任务编号<input name="task_id"></label>' +
     '<label>任务模式<select name="mode"><option value="check">仅检查状态</option><option value="resume">接续开户</option>' +
     '<option value="create">首次开户</option></select></label><label>Google 邮箱<input name="email" type="email"></label>' +
@@ -148,7 +224,6 @@ export function runAdsDraft(workflow) {
   let environment;
   let running = false;
   fields.task_id.value = crypto.randomUUID();
-  fields.interval.value = workflow.drawflow.nodes.find(n => n.label === 'ads-review')?.data?.intervalSeconds || 15;
   fields.source.onchange = () => {
     dialog.querySelector('#am-input').hidden = fields.source.value !== 'form';
     dialog.querySelector('#am-json').hidden = fields.source.value !== 'json';
@@ -183,13 +258,9 @@ export function runAdsDraft(workflow) {
     save.disabled = true;
     running = false;
   });
-  const definition = () => {
-    if (!fields.interval.reportValidity()) throw Error('请核对查询间隔。');
-    return releaseGraph(workflow, Number(fields.interval.value));
-  };
   save.onclick = () => {
     try {
-      const blob = new Blob([JSON.stringify({ drawflow: definition() }, null, 2)], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({ drawflow: releaseGraph(workflow) }, null, 2)], { type: 'application/json' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
       link.download = 'ads-onboarding.automa.json';
@@ -204,7 +275,7 @@ export function runAdsDraft(workflow) {
     submit.disabled = true;
     try {
       const data = new FormData(form);
-      const job = { graph: definition(), source: fields.source.value };
+      const job = { graph: releaseGraph(workflow), source: fields.source.value };
       if (job.source === 'form') job.task = await formTask(data, environment);
       if (job.source === 'json') job.json = data.get('json');
       if (job.source === 'excel') {

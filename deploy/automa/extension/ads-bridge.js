@@ -178,7 +178,7 @@
       && f.documentId && f.url === frameUrl && f.parentDocumentId === doc.documentId);
     if (candidates.length !== 1) return { stage: 'manual', error: 'payment-frame' };
     const paymentDocument = candidates[0].documentId;
-    if (request.action !== 'read' && command.paymentDocument !== paymentDocument) {
+    if ((request.action !== 'read' || command.documentId) && command.paymentDocument !== paymentDocument) {
       return command.paymentDocument ? { error: 'page-changed' } : null;
     }
     const state = await chrome.tabs.sendMessage(tabId, {
@@ -216,9 +216,13 @@
       ['auto-magic-ads-before-ssn', 'ads-before-ssn.automa.json'],
     ];
     const { workflows = [] } = await chrome.storage.local.get('workflows');
-    const existing = new Set(Object.values(workflows).map(flow => flow.id));
+    const existing = new Map(Object.values(workflows).map(flow => [flow.id, flow]));
+    const oldNodes = existing.get('auto-magic-ads-signup')?.drawflow?.nodes;
+    const trigger = Array.isArray(oldNodes) && oldNodes.find(node => node.label === 'trigger');
+    const migrated = trigger && trigger.data?.adsSchema === undefined;
+    if (migrated) trigger.data = { ...trigger.data, adsSchema: 2 };
     const missing = defaults.filter(([id]) => !existing.has(id));
-    if (!missing.length) return;
+    if (!migrated && !missing.length) return;
     for (const [id, file] of missing) {
       const template = await (await fetch(api.getURL(file))).json();
       const flow = { ...template, id, createdAt: Date.now(), updatedAt: Date.now() };
@@ -312,7 +316,10 @@
     }
     if (command.op !== 'page') throw Error('Unsupported command');
     const request = command.request;
-    if (request.mode !== 'check' && request.action === 'read' && url.origin === ads
+    if ((request.action !== 'read' || command.documentId) && documentId !== command.documentId) {
+      return { error: 'page-changed' };
+    }
+    if (!request.probeOnly && request.mode !== 'check' && request.action === 'read' && url.origin === ads
         && /^\/aw\/signup\//.test(url.pathname) && url.searchParams.get('hl') !== 'en'
         && !request.params.billing && !request.params.identity) {
       const state = await chrome.tabs.sendMessage(tabId,
@@ -326,7 +333,6 @@
         return { stage: 'loading' };
       }
     }
-    if (request.action !== 'read' && documentId !== command.documentId) return { error: 'page-changed' };
     try {
       if (request.mode !== 'check' && url.origin === ads && /^\/aw\/signup\//.test(url.pathname)
           && doc.frames.some(frame => frame.parentFrameId === 0

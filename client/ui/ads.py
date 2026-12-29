@@ -1,12 +1,14 @@
 """Member execution and administrator entry to the local Automa editor."""
 
+import re
+import time
 from datetime import datetime
 from enum import IntEnum
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QSignalBlocker, QStringListModel, Qt, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, QStringListModel, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,6 +18,8 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
+    QLabel,
     QLineEdit,
     QPlainTextEdit,
     QProgressBar,
@@ -96,8 +100,24 @@ def _section():
     return panel, layout
 
 
+class _TaskNotice(QLabel):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("feedback")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(True)
+        self.setAccessibleName("任务状态")
+        self.hide()
+
+    @Slot(str)
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
 class AdsView(QObject):
     progress = Signal(str)
+    editor_progress = Signal(str)
     remaining = Signal(int)
 
     def __init__(self, window, parent):
@@ -115,19 +135,45 @@ class AdsView(QObject):
         self._ready = False
         self._locked = False
         self._reload_pending = False
+        self._editor_started: float | None = None
+        self._editor_message = ""
 
         self.version_label = label("等待同步", "muted")
         self.sync_button = button("同步工作流")
         self.editor = button("管理员调试")
         self.editor.hide()
         line(
-            parent,
+            window.ads_header,
             label("Google Ads", "heading"),
             self.version_label,
             None,
             self.editor,
             self.sync_button,
         )
+        self.editor_banner = QWidget()
+        editor_status = QHBoxLayout(self.editor_banner)
+        editor_status.setContentsMargins(0, 0, 0, 0)
+        self.editor_notice = label("", "feedback", True)
+        self.editor_notice.setAccessibleName("管理员调试状态")
+        self.editor_stop = button("结束调试")
+        self.editor_stop.hide()
+        self.editor_stop.clicked.connect(self._stop_editor)
+        editor_status.addWidget(self.editor_notice, 1)
+        editor_status.addWidget(self.editor_stop)
+        window.ads_header.addWidget(self.editor_banner)
+        self.editor_banner.hide()
+        self._editor_timer = QTimer(self)
+        self._editor_timer.timeout.connect(self._show_editor_feedback)
+        self.editor_progress.connect(self._update_editor_progress, Qt.ConnectionType.QueuedConnection)
+        self.pause = button("暂停")
+        self.pause.hide()
+        self.notice = _TaskNotice()
+        self.progress.connect(self.notice.setText, Qt.ConnectionType.QueuedConnection)
+        task_status = QHBoxLayout()
+        task_status.setSpacing(10)
+        task_status.addWidget(self.notice, 1)
+        task_status.addWidget(self.pause)
+        window.ads_header.addLayout(task_status)
         self.source = QTabBar()
         self.source.setObjectName("sources")
         self.source.setAccessibleName("Google Ads 任务")
@@ -179,17 +225,8 @@ class AdsView(QObject):
         parent.addWidget(self.json)
 
         self.run = button("执行任务", True)
-        self.pause = button("暂停")
-        self.pause.hide()
         self.clear_button = button("清空资料")
-        self.notice = label("", "feedback", True)
-        self.progress.connect(self.notice.setText, Qt.ConnectionType.QueuedConnection)
-        actions = QHBoxLayout()
-        actions.setSpacing(10)
-        actions.addWidget(self.notice, 1)
-        for widget in (self.clear_button, self.pause, self.run):
-            actions.addWidget(widget)
-        parent.addLayout(actions)
+        line(parent, None, self.clear_button, self.run)
 
         self.history_panel, recent = _section()
         self.batch_selector = Choice()
@@ -539,10 +576,11 @@ class AdsView(QObject):
         history = source == Source.HISTORY
         running = bool(self.window._active & {"ads-run", "ads-editor"})
         self.sync_button.setEnabled(logged and enabled)
-        available = enabled and self._ready and bool(self.env.currentData()) and not self.creating
+        has_environment = bool(self.env.currentData()) and not self.creating
+        available = enabled and self._ready and has_environment
         self.refresh_env.setEnabled(enabled and "refresh" not in self.window._active)
         self.editor.setVisible(self.authorized and single and not self.creating)
-        self.editor.setEnabled(available and self.authorized and logged)
+        self.editor.setEnabled(enabled and single and not self.creating and self.authorized and logged)
         self.resource_panel.setVisible(not single or running)
         self.stats.limit.setEnabled(enabled)
         self.run.setVisible(not history and not running)
@@ -560,7 +598,10 @@ class AdsView(QObject):
             and (source != Source.JSON or not self.json.document().isEmpty())
             and not history
         )
-        for widget in (self.form, self.import_panel, self.json, self.clear_button):
+        form_editable = enabled or "ads-editor" in self.window._active
+        self.form.setEnabled(form_editable)
+        self.json.setEnabled(form_editable)
+        for widget in (self.import_panel, self.clear_button):
             widget.setEnabled(enabled)
         self._selection()
 
@@ -634,7 +675,9 @@ class AdsView(QObject):
         self.hub_problem.setText(self.window._last_hub_error)
         self.hub_problem.setVisible(bool(self.window._last_hub_error))
         self.env.set_rows(rows)
-        groups = sorted({row.details.group for row in rows if row.details.group})
+        groups = self.window.group_filter.options or sorted(
+            {row.details.group for row in rows if row.details.group}
+        )
         if groups != self.group_names.stringList():
             self.group_names.setStringList(groups)
         self._buttons()
@@ -671,6 +714,7 @@ class AdsView(QObject):
 
     def shutdown(self):
         self.cancel.set()
+        self._editor_timer.stop()
         self._clear()
 
     def change_profile(self):
@@ -679,6 +723,7 @@ class AdsView(QObject):
         self.env_source.setCurrentIndex(EnvironmentSource.EXISTING)
         self.authorized = False
         self.editor.hide()
+        self._editor_feedback("")
         self.version = ""
         self.records = []
         self.attempts = []
@@ -875,12 +920,21 @@ class AdsView(QObject):
 
     def _launch(self, name, operation):
         self.cancel.clear()
-        self.pause.show()
-        self.pause.setEnabled(True)
-        self.notice.setText("正在启动任务…")
+        if name == "ads-editor":
+            self._editor_started = time.monotonic()
+            self.editor_stop.setEnabled(True)
+            self.editor_stop.show()
+            self._editor_timer.start(1000)
+            self._editor_feedback("正在准备打开 Automa 编辑器…")
+        else:
+            self.pause.show()
+            self.pause.setEnabled(True)
+            self._editor_feedback("")
+            self.notice.setText("正在启动任务…")
         self.window.set_account_enabled(False)
         self.window.check_button.setEnabled(False)
-        self.window.refresh_button.setEnabled(False)
+        if name == "ads-run":
+            self.window.refresh_button.setEnabled(False)
         self.window._submit(name, operation)
         if name == "ads-run":
             self.source.setCurrentIndex(Source.HISTORY)
@@ -909,6 +963,8 @@ class AdsView(QObject):
         if any(task.version and task.version != self.version for task in requests):
             self.notice.setText("任务中的版本与当前工作流版本不符，请核对后再试。")
             return
+        existing = self.source.currentIndex() == Source.FORM and not self.creating
+        row = self.env.current_row() if existing else None
         self._clear()
         self.batch_bar.setRange(0, len(requests))
         self._batch_progress(len(requests))
@@ -922,6 +978,7 @@ class AdsView(QObject):
                 self.progress.emit,
                 self.cancel.is_set,
                 hub=self.window.hub,
+                expected_team=row.team if row else None,
                 limit=self.window.limit,
                 usage=self._usage,
                 monitor=self.window.monitor,
@@ -958,15 +1015,52 @@ class AdsView(QObject):
         self.pause.setEnabled(False)
         self.notice.setText("正在等待当前步骤结束…")
 
+    def _stop_editor(self):
+        self.cancel.set()
+        self.editor_stop.setEnabled(False)
+        self._editor_feedback("正在结束调试，等待当前步骤确认…")
+
+    @Slot(str)
+    def _update_editor_progress(self, message):
+        if self._editor_started is not None and not self.cancel.is_set():
+            self._editor_feedback(message)
+
+    def _editor_feedback(self, message):
+        self._editor_message = message
+        self._show_editor_feedback()
+
+    def _show_editor_feedback(self):
+        message = self._editor_message
+        if self._editor_started is not None:
+            seconds = int(time.monotonic() - self._editor_started)
+            message = f"{message}  已用时 {seconds} 秒"
+        self.editor_notice.setText(message)
+        self.editor_banner.setVisible(bool(message))
+
     def _editor(self):
+        if not self.editor.isEnabled():
+            return
         env = self.env.currentData()
-        if self.authorized and env:
-            self._launch(
-                "ads-editor",
-                lambda: ads.open_editor(
-                    self.root, env, ready=self.progress.emit, stop=self.cancel.is_set
-                ),
-            )
+        if not env:
+            value, accepted = QInputDialog.getText(self.window, "管理员调试", "HubStudio 环境 ID")
+            if not accepted or not self.editor.isEnabled():
+                return
+            env = value.strip()
+            if not re.fullmatch(r"[1-9][0-9]{0,31}", env):
+                self._editor_feedback("请输入有效的 HubStudio 环境 ID。")
+                return
+        row = self.env.current_row()
+        team = row.team if row and row.code == env else self.window.hub.api.groups.get(env, "")
+        self._launch(
+            "ads-editor",
+            lambda: ads.open_editor(
+                self.root,
+                env,
+                expected_team=team,
+                ready=self.editor_progress.emit,
+                stop=self.cancel.is_set,
+            ),
+        )
 
     def completed(self, name, value, error):
         if name == "ads-data":
@@ -990,10 +1084,13 @@ class AdsView(QObject):
             self.window.set_account_enabled(True)
             self.window.check_button.setEnabled(bool(self.window.profile.token_ref))
             self.pause.hide()
-            if error:
+            if name == "ads-editor":
+                self._editor_started = None
+                self._editor_timer.stop()
+                self.editor_stop.hide()
+                self._editor_feedback(error or "编辑器调试已结束。")
+            elif error:
                 self.notice.setText(error)
-            elif name == "ads-editor":
-                self.notice.setText("编辑器调试已结束。")
             elif len(value) == 1:
                 self.notice.setText(value[0]["message"])
             else:
@@ -1002,10 +1099,11 @@ class AdsView(QObject):
                     f"本轮已处理 {len(value) - waiting} 项，待执行 {waiting} 项。请在执行记录中核对结果。"
                 )
             self.reload()
-            self.window._hub_ready = False
-            self.window._next_list_load = 0.0
+            if name == "ads-run":
+                self.window._hub_ready = False
+                self.window._next_list_load = 0.0
             self.window._render()
-            self.window._refresh()
+            self.window._refresh(status_only=name == "ads-editor")
             self.window._send_events()
             self.window._measure()
         self._buttons()

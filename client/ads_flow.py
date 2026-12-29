@@ -5,6 +5,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
+from contracts.ads_catalog import ADS_CONTROLS, EDITABLE_SCHEMA
+
 from .ads_inputs import ACTIONS
 from .ads_state import Checkpoint
 from .storage import ClientError
@@ -18,6 +20,8 @@ STAGES = {
     "ads-verification": {"tag", "verification", "identity", "pay", "receipt"},
     "ads-review": {"reviewing", "verified", "rejected", "supplement"},
 }
+STAGE_LABEL = {stage: label for label, stages in STAGES.items() for stage in stages}
+STAGE_ORDER = {label: index for index, label in enumerate(STAGES)}
 LABELS = {
     "ads-target": "核对目标账号",
     "ads-business": "核对业务资料和仅开户选项",
@@ -75,6 +79,7 @@ OBSERVATIONS = {
     "billing": {"saved", "required"},
     "verification": {"reviewing", "verified", "rejected", "supplement", "required"},
 }
+GRAPH_COMPLETE = "completed", "已完成画布中的节点。"
 
 
 class Pause(ClientError):
@@ -100,7 +105,13 @@ class Flow:
         self.clock = clock
         self.sleep = sleep
         self.nodes = {n["label"]: n for n in record.graph["nodes"]}
-        self.interval = self.nodes["ads-review"]["data"]["intervalSeconds"]
+        self.steps = (
+            record.graph["nodes"][1:] if record.graph.get("schemaVersion") == EDITABLE_SCHEMA else None
+        )
+        self.interval = self.nodes.get("ads-review", {}).get("data", {}).get("intervalSeconds", 15)
+        if self.steps is not None:
+            order = [STAGE_ORDER[node["label"]] for node in self.steps if node["label"] in STAGE_ORDER]
+            self.default_order = order == sorted(order)
         self.visited_policy = False
         self.selected_account = False
         self.review_only = bool(self.state.get("review_until"))
@@ -108,6 +119,7 @@ class Flow:
         self.refreshing_document = None
         self.bound = False
         self.last_stage = ""
+        self.last_node = ""
 
     @property
     def mode(self):
@@ -122,11 +134,14 @@ class Flow:
                 raise Pause("已暂停，等待从原任务继续。")
             self.sleep(max(0, min(end - self.clock(), 0.5)))
 
-    def _report(self, stage: str, message: str = ""):
-        label = next((key for key, pages in STAGES.items() if stage in pages), "ads-target")
-        node = self.nodes[label]
+    def _report(self, stage: str, message: str = "", *, node=None):
+        label = STAGE_LABEL.get(stage, "ads-target")
+        node = node or self.nodes.get(label)
         self.record.stage = label.replace("-", "_")
-        self.record.snapshot["node"] = node["id"]
+        if node:
+            self.record.snapshot["node"] = node["id"]
+        else:
+            self.record.snapshot.pop("node", None)
         text = message or LABELS[label]
         self.record.save(text)
         self.progress(self.record.stage, text)
@@ -151,13 +166,43 @@ class Flow:
             result["identity"] = params.get("identity", {})
         return result
 
-    def _read(self, stage=""):
+    def _instructions(self, node):
+        if not node:
+            return {}
+        if node["label"] == "ads-action":
+            data = node["data"]
+            result = {"operation": data}
+            if data["control"] == "business.next":
+                label = next(
+                    (
+                        previous["data"]["label"]
+                        for previous in reversed(self.steps[: self._graph_position()])
+                        if previous["label"] == "ads-action"
+                        and previous["data"]["control"] == "business.website"
+                    ),
+                    "",
+                )
+                if label:
+                    result["selectors"] = {"business.website": label}
+            return result
+        return {"selectors": node["data"]["actions"]} if node["data"].get("actions") else {}
+
+    def _read(self, stage="", *, node=None, probe=False, page=None):
+        binding = {}
+        if page is not None:
+            if not page.get("documentId"):
+                raise Unconfirmed("无法绑定当前画布节点的页面。")
+            binding["documentId"] = page["documentId"]
+            if page.get("paymentDocument"):
+                binding["paymentDocument"] = page["paymentDocument"]
         return self.bridge.send(
             "page",
+            **binding,
             request={
                 "action": "read",
                 "mode": self.mode,
                 "params": self._params(stage),
+                **({"probeOnly": True} if probe else self._instructions(node)),
             },
         )
 
@@ -238,13 +283,19 @@ class Flow:
         self.record.save("已核对上一步的页面结果。")
         return True
 
-    def _advance(self, page):
+    def _advance(self, page, *, node=None):
         stage = page["stage"]
         if self.stop():
             raise Pause("已暂停，等待从原任务继续。")
         if self.mode == "check":
             raise Pause("状态查询已停止，未执行写入。")
         auth = self._permit(page)
+        explicit = node and node["label"] == "ads-action"
+        if explicit:
+            if auth:
+                raise Pause("该画布操作无法使用任务预授权。")
+            self.state["graph_pending"] = node["id"]
+            self.record.save("已登记画布操作，等待页面确认。")
         if auth:
             self.state["pending"] = auth["actionId"]
             self.state.setdefault("used", []).append(auth["actionId"])
@@ -258,14 +309,68 @@ class Flow:
                 "expectedStage": stage,
                 "mode": self.mode,
                 "params": self._params(stage),
+                **self._instructions(node),
                 **auth,
             },
         )
-        if result.get("error") or not result.get("changed"):
+        changed = result.get("changed")
+        if result.get("error") or not changed or (explicit and changed is not True):
+            if explicit:
+                raise Unconfirmed("画布操作尚无明确结果，已阻止重复执行。")
             if result.get("error") == "page-changed":
                 # A navigation can destroy the listener before its reply arrives.
                 return
             raise Pause(ERRORS.get(result.get("error"), "页面控件或授权已变化，请核对当前步骤。"))
+
+    def _graph_position(self):
+        cursor = self.state.get("graph_cursor", 0)
+        if type(cursor) is not int or not 0 <= cursor <= len(self.steps):
+            raise Unconfirmed("无法核对工作流节点进度。")
+        return cursor
+
+    @staticmethod
+    def _matches(node, stage):
+        if node["label"] == "ads-action":
+            return ADS_CONTROLS[node["data"]["control"]]["stage"] == stage
+        return stage in STAGES[node["label"]]
+
+    def _select_node(self, stage):
+        position = self._graph_position()
+        if position == len(self.steps):
+            return None
+        node = self.steps[position]
+        if self._matches(node, stage):
+            return node
+        current_order = STAGE_ORDER.get(STAGE_LABEL.get(stage), -1)
+        if self.state.get("graph_entered"):
+            position += 1
+            if position == len(self.steps) and current_order > STAGE_ORDER[node["label"]]:
+                self._complete_node(position)
+                return None
+        # Google can legitimately omit an earlier default section, for example
+        # when resuming from policy. An explicit control or reordered section
+        # must never be skipped based only on the currently visible page.
+        for index in range(position, len(self.steps)):
+            node = self.steps[index]
+            if self._matches(node, stage):
+                self._complete_node(index)
+                return node
+            order = STAGE_ORDER.get(node["label"])
+            if (
+                not self.default_order
+                or order is None
+                or order >= current_order
+                or node["data"].get("actions")
+            ):
+                break
+        raise Pause("当前页面与画布的执行顺序不匹配，请核对节点和原页面。")
+
+    def _complete_node(self, position):
+        self.state["graph_cursor"] = position
+        self.state.pop("graph_entered", None)
+        self.state.pop("graph_pending", None)
+        self.record.save("已确认画布节点进度。")
+        return position == len(self.steps)
 
     def _review(self, page):
         now = self.clock()
@@ -313,6 +418,13 @@ class Flow:
         return "unknown", "当前页面无法确认验证状态，请核对现场。"
 
     def run(self):
+        if (
+            self.steps is not None
+            and self._graph_position() == len(self.steps)
+            and not self.state.get("graph_pending")
+            and not self.state.get("pending")
+        ):
+            return GRAPH_COMPLETE
         params = self._params()
         self._report("workspace")
         opened = self.bridge.send(
@@ -345,11 +457,12 @@ class Flow:
         self.resume_check = False
 
     def _loop(self):
+        editable = self.steps is not None
         deadline = self.clock() + 45
         attempts = 0
         actions = 0
         while not self.stop():
-            page = self._read()
+            page = self._read(probe=editable)
             stage, error = page.get("stage", "unknown"), page.get("error")
             if self.refreshing_document:
                 if not page.get("documentId") or page["documentId"] == self.refreshing_document:
@@ -368,6 +481,8 @@ class Flow:
             if stage == "manual":
                 raise Pause(ERRORS["manual"])
             if stage == "accounts":
+                if editable and (self.state.get("pending") or self.state.get("graph_pending")):
+                    raise Unconfirmed("上一步操作尚无明确结果，请核对原页面。")
                 if not self._params()["cid"] or self.mode == "create" or self.selected_account:
                     raise Pause(ERRORS["identity-ambiguous"])
                 self.selected_account = True
@@ -387,13 +502,60 @@ class Flow:
                 self.resume_check = False
                 self._refresh(page)
                 continue
-            if stage != self.last_stage:
+            node = None
+            if editable:
+                position = self._graph_position()
+                active = self.steps[position] if position < len(self.steps) else None
+                matches = active is not None and self._matches(active, stage)
+                if intent := self.state.get("graph_pending"):
+                    if not matches or active["id"] != intent or self.mode == "check":
+                        raise Unconfirmed("画布操作尚无明确结果，已阻止重复执行。")
+                if self.state.get("pending") and not matches and not self._acknowledge(page):
+                    if self.clock() >= deadline:
+                        raise Unconfirmed("尚未确认上一步提交结果，已阻止重复提交。")
+                    self._wait(0.6)
+                    continue
+                if (
+                    stage == "workspace"
+                    and self.mode != "check"
+                    and matches
+                    and position + 1 == len(self.steps)
+                    and not self.state.get("pending")
+                    and (self.state.get("graph_entered") or not active["data"].get("actions"))
+                ):
+                    self._report(stage, node=active)
+                    self._complete_node(position + 1)
+                    return GRAPH_COMPLETE
+                if stage != "workspace" and (self.mode != "check" or self.review_only):
+                    node = self._select_node(stage)
+                    if node is None:
+                        return GRAPH_COMPLETE
+                    if stage not in OUTCOMES:
+                        observed = page
+                        page = self._read(node=node, page=observed)
+                        if not self._same_page(observed, page):
+                            if self.clock() >= deadline:
+                                raise Pause("无法确认当前画布节点的页面，请核对原环境。")
+                            self._wait(0.5)
+                            continue
+                        self._verify(page)
+                        if node["label"] != "ads-action":
+                            self.state["graph_entered"] = True
+            node_id = node["id"] if node else ""
+            if stage != self.last_stage or node_id != self.last_node:
                 self.last_stage = stage
-                self._report(stage)
+                self.last_node = node_id
+                self._report(stage, node=node)
                 attempts = 0
                 deadline = self.clock() + 45
             if page.get("needs"):
-                page = self._read(stage)
+                observed = page
+                page = self._read(stage, node=node, page=observed if editable else None)
+                if editable and not self._same_page(observed, page):
+                    if self.clock() >= deadline:
+                        raise Pause("无法确认当前画布节点的页面，请核对原环境。")
+                    self._wait(0.5)
+                    continue
                 if page.get("stage") != stage:
                     continue
                 self._verify(page)
@@ -411,6 +573,8 @@ class Flow:
                 self._wait(0.6)
                 continue
             if stage in OUTCOMES:
+                if node and self._graph_position() + 1 < len(self.steps):
+                    raise Pause("审核结果已出现，画布后续节点无法在当前页面执行。")
                 if stage == "reviewing":
                     result = self._review(page)
                     if not result:
@@ -420,8 +584,20 @@ class Flow:
                 return self._check_result(page)
             if self.mode == "check":
                 return self._check_result(page)
+            explicit = node is not None and node["label"] == "ads-action"
+            if explicit and page.get("operationDone") is True and not page.get("error"):
+                if ADS_CONTROLS[node["data"]["control"]]["kind"] not in {"fill", "clear"}:
+                    raise Unconfirmed("无法确认画布点击操作的结果。")
+                if self._complete_node(self._graph_position() + 1):
+                    return GRAPH_COMPLETE
+                continue
+            if self.state.get("graph_pending"):
+                raise Unconfirmed("画布操作尚无明确结果，已阻止重复执行。")
             if stage == "created":
                 self.state["created"] = True
+                if node and self._graph_position() + 1 == len(self.steps):
+                    self._complete_node(len(self.steps))
+                    return GRAPH_COMPLETE
                 self.record.save("已检测到 Google 账号创建回执。")
             if page.get("needs"):
                 raise Pause("缺少本步骤需要的任务资料，请补充后继续。")
@@ -431,6 +607,17 @@ class Flow:
                 raise Pause("当前页面长时间未能完成，已暂停并保留原现场。")
             attempts += 1
             actions += 1
-            self._advance(page)
+            self._advance(page, node=node)
+            if explicit and self._complete_node(self._graph_position() + 1):
+                return GRAPH_COMPLETE
             self._wait(0.6)
         raise Pause("已按照停止请求暂停执行。")
+
+    @staticmethod
+    def _same_page(first, second):
+        return (
+            second.get("error") != "page-changed"
+            and first.get("stage") == second.get("stage")
+            and first.get("documentId") == second.get("documentId")
+            and first.get("paymentDocument") == second.get("paymentDocument")
+        )

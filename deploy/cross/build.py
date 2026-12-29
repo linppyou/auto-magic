@@ -253,6 +253,7 @@ def check_runtime(path: Path, gui: bool):
             "packages/PySide6/QtWidgets.pyd",
             "client/branding.py",
             "client/ui/controls.py",
+            "client/ui/theme.py",
             "client/ui/environments.py",
             "client/ui/ads.py",
             "client/ui/views.py",

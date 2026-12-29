@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from conftest import mock_environment_pages
 from filelock import FileLock
 
 from client import hubstudio, storage, workflows
@@ -77,7 +78,7 @@ def hub(tmp_path, monkeypatch):
     hub = Environments(tmp_path)
 
     @contextmanager
-    def preview(code, extension, *, on_open, on_close, before_open):
+    def preview(code, extension, *, on_open, on_close, before_open, expected_team=None):
         assert code == "812345" and extension == tmp_path
         assert before_open()
         on_open()
@@ -206,7 +207,8 @@ def test_workers_run_distinct_environments_together_with_shared_ownership_checks
         body = json.loads(req.content)
         endpoint = req.url.path.split("/")[-1]
         if endpoint == "list":
-            data = {"list": [{"containerCode": job.code} for job in jobs]}
+            (target,) = body["containerCodes"]
+            data = {"list": [{"containerCode": job.code} for job in jobs if job.code == target]}
         elif endpoint == "all-browser-status":
             (code,) = body["containerCodes"]
             active = code in markers
@@ -359,7 +361,7 @@ def test_controls_recheck_selection_and_serialize(hub, monkeypatch):
     window = Window(hub.data_dir, preview=True)
     window.hub = hub
     rows = [Row("812345", "示例环境", "已关闭", "可用", "打开"), Row("52", "其他", "使用中", "占用")]
-    monkeypatch.setattr(hub, "refresh", lambda **kw: list(rows))
+    mock_environment_pages(window, monkeypatch, lambda **kw: list(rows))
     release = Event()
     received = []
 

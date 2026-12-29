@@ -116,12 +116,14 @@ class WorkflowView:
         self.hint.setText(hint)
 
     def request(self):
+        row = self.environment.current_row()
         return workflows.Request(
-            self.environment.currentData() or "",
+            row.code if row else "",
             self.flow.currentData() or "",
             self.key.text().strip(),
             self.name.text().strip(),
             self.group.currentText() if self.flow.currentData() == "grouped" else "",
+            expected_team=row.team if row else None,
         )
 
     def started(self, request):

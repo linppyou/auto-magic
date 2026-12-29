@@ -1,6 +1,7 @@
 import {
   ACCOUNT_FIELDS, BUSINESS_FIELDS, normalizeWebsiteUrl,
 } from '@/workflowEngine/ads-onboarding';
+import controls from '@/utils/ads-actions.json';
 import {
   BUTTON, CHECKBOX, FIELD, LABEL, RADIO, activeRoot, all, button, chosen, clean, controlName,
   currentAccount, enabled, find, matches, one, paymentAmount, title, verificationStatus,
@@ -15,6 +16,7 @@ const POLICY_PATH = /^\/aw\/policy\/account\/?$/;
 const TARGETS = /^\/(?:aw\/(?:signup(?:\/.*)?|policy\/account|campaigns|overview|accountoverview)|signup|nav\/selectaccount)?\/?$/;
 const SUBMIT = /^(?:Submit|Submit answer|提交|提交回答)$/i;
 const WEBSITE_FIELD = /^(?:Website URL|Enter (?:a )?(?:web ?page |website )?URL|网站网址)(?:\s*(?:\(required\)|\*))?$/i;
+const TEXT_FIELD = 'input[type=text],input[type=url],input[type=search],input:not([type]),textarea';
 const actionsUsed = new Set();
 
 // A read computes a single possible action without touching the page. Only the
@@ -75,20 +77,42 @@ function section(root, label, selector, otherLabels) {
   return null;
 }
 
-function website(root, params) {
+function controlLabel(selectors, key) {
+  return typeof selectors?.[key] === 'string' ? clean(selectors[key]) : '';
+}
+
+function namedButton(root, pattern, selectors, key) {
+  const label = controlLabel(selectors, key);
+  // An authored label can select among the recognized controls for this
+  // operation. It cannot redefine a submit or navigation into a different action.
+  return label ? one(matches(root, BUTTON, pattern).filter(el => (
+    controlName(el) === label || title(el) === label
+  ))) : button(root, pattern);
+}
+
+function websiteInput(root, selectors, radio) {
+  const label = controlLabel(selectors, 'business.website');
+  if (label) return find(root, TEXT_FIELD, label);
+  return find(root, 'input', WEBSITE_FIELD)
+    || one(all(radio?.parentElement || root, 'input[type=url],input[type=text]'));
+}
+
+function website(root, params, selectors, operation) {
   const desired = normalizeWebsiteUrl(params.website_url);
   if (!desired) return missing('website_url');
   const radio = find(root, RADIO, /^(?:A website|Your website|我的网站)(?:$|\s)/i);
-  if (radio && !chosen(radio)) return click(radio);
-  const input = find(root, 'input', WEBSITE_FIELD)
-    || one(all(radio?.parentElement || root, 'input[type=url],input[type=text]'));
+  if (radio && !chosen(radio)) return operation ? blocked('website-missing') : click(radio);
+  const input = websiteInput(root, selectors, radio);
   if (!input || input.type === 'password') return blocked('website-missing');
-  if (normalizeWebsiteUrl(input.value) !== desired) return setValue(input, desired);
+  if (normalizeWebsiteUrl(input.value) !== desired) {
+    return operation === 'business.next' ? blocked('website-invalid') : setValue(input, desired);
+  }
   if (input.getAttribute('aria-invalid') === 'true' || !input.validity.valid) return blocked('website-invalid');
-  return click(button(root, /^(?:Next|Continue|下一步|继续)$/i));
+  if (operation === 'business.website') return { operationDone: true };
+  return click(namedButton(root, /^(?:Next|Continue|下一步|继续)$/i, selectors, 'business.next'));
 }
 
-function review(root) {
+function reviewFields(root, selectors) {
   const fields = [
     /^(?:Describe what makes your business unique|Business description)$/i,
     /^(?:What specific products or services are you advertising in this campaign|What products or services is your business advertising)\?$/i,
@@ -101,8 +125,17 @@ function review(root) {
   const description = area(0, 'textarea') || combined;
   const products = area(1, 'input,' + CHIP) || combined;
   const pages = area(2, CHECKBOX + ',[aria-pressed]');
-  const textarea = description && one(all(description, 'textarea'));
-  const product = products && one(all(products, 'input[type=text],input:not([type]),input[type=search]'));
+  const descriptionLabel = controlLabel(selectors, 'review.description');
+  const productLabel = controlLabel(selectors, 'review.product');
+  const textarea = descriptionLabel ? find(root, 'textarea', descriptionLabel)
+    : description && one(all(description, 'textarea'));
+  const product = productLabel ? find(root, 'input[type=text],input:not([type]),input[type=search]', productLabel)
+    : products && one(all(products, 'input[type=text],input:not([type]),input[type=search]'));
+  return { textarea, product, products, pages };
+}
+
+function review(root, selectors) {
+  const { textarea, product, products, pages } = reviewFields(root, selectors);
   if (!textarea || !product || !pages) return blocked('review-incomplete');
   if (textarea.value) return setValue(textarea, '');
   if (product.value) return setValue(product, '');
@@ -114,10 +147,10 @@ function review(root) {
   if (remove.length) return click(remove[0]);
   const checked = all(pages, CHECKBOX + ',[aria-pressed]').find(chosen);
   if (checked) return click(checked);
-  return click(button(root, /^(?:Next|下一步)$/i));
+  return click(namedButton(root, /^(?:Next|下一步)$/i, selectors, 'review.next'));
 }
 
-function settings(root, params) {
+function settings(root, params, selectors) {
   if ((params.country && params.country !== 'US') || (params.currency && params.currency !== 'USD')
       || (params.timezone && params.timezone !== 'America/Los_Angeles')) return blocked('region-mismatch');
   for (const field of ACCOUNT_FIELDS) {
@@ -126,7 +159,7 @@ function settings(root, params) {
     const change = selectOption(control, field.matches);
     if (change) return change;
   }
-  return click(button(root, /^(?:Continue|继续)$/i), 'settings', 'settings');
+  return click(namedButton(root, /^(?:Continue|继续)$/i, selectors, 'settings.continue'), 'settings', 'settings');
 }
 
 function radioChoice(group, label) {
@@ -169,10 +202,13 @@ function fieldValue(field, key, raw) {
   return raw;
 }
 
-function fill(root, fields, data, required) {
+function fill(root, fields, data, required, scope, selectors) {
   const found = new Set();
   for (const [key, label] of fields) {
-    const candidates = matches(root, FIELD, label);
+    const known = matches(root, FIELD, label);
+    const name = controlLabel(selectors, scope + '.' + key);
+    const candidates = name ? known.filter(el => controlName(el) === name || title(el) === name) : known;
+    if (name && known.length && !candidates.length) return blocked('field-missing');
     if (candidates.length > 1) return blocked('field-ambiguous');
     const input = one(candidates);
     if (!input) continue;
@@ -196,7 +232,7 @@ function fill(root, fields, data, required) {
   return null;
 }
 
-function billing(root, params) {
+function billing(root, params, selectors) {
   const data = params.billing;
   if (!data) return missing('billing');
   const profile = button(root, /^(?:Create a payments profile|Create new payments profile|创建付款资料)$/i);
@@ -211,7 +247,7 @@ function billing(root, params) {
       const choice = selectOption(type, name => /^(?:Individual|个人)$/i.test(name));
       if (choice) return choice;
     }
-    const field = fill(root, billingFields, data, ['name', 'zip']);
+    const field = fill(root, billingFields, data, ['name', 'zip'], 'billing', selectors);
     return field || click(create, 'submit_billing', 'billing.profile');
   }
   if (all(root, 'iframe').some(frame => /payments\.google|pay\.google|payments\.googleusercontent/.test(frame.src))) {
@@ -227,14 +263,14 @@ function billing(root, params) {
     const selection = booleanChoice(groups[0], answer);
     if (selection) return selection;
   }
-  const plan = click(button(root, SUBMIT), 'submit_billing', 'billing.submit');
+  const plan = click(namedButton(root, SUBMIT, selectors, 'billing.submit'), 'submit_billing', 'billing.submit');
   return { ...plan, acceptsTerms: matches(root, CHECKBOX, TERMS).length > 0 };
 }
 
-function payment(root, params) {
+function payment(root, params, selectors) {
   if (!params.billing) return missing('billing');
-  const field = fill(root, paymentFields, params.billing, ['card_number', 'expiry', 'cvv']);
-  return field || click(button(root, /^(?:Save|保存)$/i), 'save_payment', 'payment.card');
+  const field = fill(root, paymentFields, params.billing, ['card_number', 'expiry', 'cvv'], 'payment', selectors);
+  return field || click(namedButton(root, /^(?:Save|保存)$/i, selectors, 'payment.save'), 'save_payment', 'payment.card');
 }
 
 function paymentFrame(root) {
@@ -259,11 +295,15 @@ function observePaymentFrame(request) {
     return {stage: 'manual', error: 'manual'};
   }
   if (matches(root, 'input', paymentFields[0][1]).length === 1) {
-    return {stage: 'payment', ...payment(root, request.params)};
+    if (request.probeOnly) return { stage: 'payment' };
+    if (request.operation) return { stage: 'payment', error: 'operation-wrong-stage' };
+    return {stage: 'payment', ...payment(root, request.params, request.selectors)};
   }
   if (/Create a payments profile|创建付款资料/i.test(title(root))
       && button(root, /^(?:Create|创建)$/i) && matches(root, FIELD, billingFields[0][1]).length === 1) {
-    return {stage: 'billing', ...billing(root, request.params)};
+    if (request.probeOnly) return { stage: 'billing' };
+    if (request.operation) return { stage: 'billing', error: 'operation-wrong-stage' };
+    return {stage: 'billing', ...billing(root, request.params, request.selectors)};
   }
   return blocked('unsupported-frame');
 }
@@ -319,7 +359,7 @@ function documentForm(root, data) {
   return click(button(root, /^(?:Next|Submit|下一步|提交)$/i), 'submit_identity', 'identity.document');
 }
 
-function identityForm(root, params) {
+function identityForm(root, params, selectors) {
   const data = params.identity;
   if (!data) return missing('identity');
   const text = title(root);
@@ -344,7 +384,7 @@ function identityForm(root, params) {
   const hasDocuments = all(root, 'input[type="file"]').length > 0;
   const hasSsn = matches(root, FIELD, personalFields[6][1]).length > 0;
   const required = hasDocuments ? [] : hasSsn ? ['ssn'] : ['street', 'city', 'zip'];
-  const field = fill(root, personalFields, data, required);
+  const field = fill(root, personalFields, data, required, 'identity', selectors);
   if (field) return field;
   if (hasDocuments) return documentForm(root, data);
   return submit(hasSsn ? 'ssn' : 'address');
@@ -354,9 +394,11 @@ const TERMS = /^(?:I agree to the Google Ads Terms|I accept the Google Ads Terms
 const ACCOUNT_ONLY = /^(?:Set up an account only|Create an account without a campaign|创建不包含广告系列的账号)$/i;
 const TAG_LATER = /^(?:I'll do this later|Set up later|Do this later|稍后再做|以后再做)$/i;
 
-function introButton(root) {
+function introButton(root, selectors) {
+  const label = controlLabel(selectors, 'intro.start');
   return one(matches(root, BUTTON, /^Create your first campaign$/i).filter(element =>
-    element.closest('dialog[open],[aria-modal="true"],[role="dialog"],[role="alertdialog"]')
+    (!label || controlName(element) === label || title(element) === label)
+    && element.closest('dialog[open],[aria-modal="true"],[role="dialog"],[role="alertdialog"]')
     && !element.closest('awsm-breadcrumbs,nav,[role="navigation"],header,[role="banner"]')));
 }
 
@@ -429,29 +471,67 @@ function accountDestination(params) {
   return one(links)?.href;
 }
 
-function nextAction(stage, root, params) {
+const BUTTON_TARGETS = {
+  'review.next': /^(?:Next|下一步)$/i,
+  'link.skip': /^(?:Skip|跳过)$/i,
+  'leave.confirm': /^Leave campaign creation$/i,
+  'tag.later': TAG_LATER,
+  'receipt.dismiss': /^(?:OK|Done|确定)$/i,
+};
+
+function managedClick(root, control, selectors) {
+  if (control === 'intro.start') return click(introButton(root, selectors));
+  if (control === 'goal.account') {
+    const account = namedButton(root, ACCOUNT_ONLY, selectors, control);
+    return click(account || namedButton(root, /^(?:Skip|跳过)$/i, selectors, control));
+  }
+  const pattern = BUTTON_TARGETS[control];
+  return pattern ? click(namedButton(root, pattern, selectors, control)) : blocked('unknown-operation');
+}
+
+function standaloneAction(stage, root, params, operation, relatedSelectors) {
+  const { control, label } = operation;
+  const spec = Object.hasOwn(controls, control) && controls[control];
+  if (!spec?.standalone || spec.stage !== stage) return blocked('operation-wrong-stage');
+  const selectors = { [control]: label };
+  if (control === 'business.next') {
+    selectors['business.website'] = controlLabel(relatedSelectors, 'business.website');
+  }
+  if (control === 'business.website' || control === 'business.next') {
+    return website(root, params, selectors, control);
+  }
+  if (control === 'review.description' || control === 'review.product') {
+    const { textarea, product } = reviewFields(root, selectors);
+    const input = control === 'review.description' ? textarea : product;
+    if (!input) return blocked('field-missing');
+    return input.value ? setValue(input, '') : { operationDone: true };
+  }
+  return managedClick(root, control, selectors);
+}
+
+function nextAction(stage, root, params, selectors) {
   switch (stage) {
     case 'landing': return startSignup(root);
-    case 'intro': return click(introButton(root));
-    case 'business': return website(root, params);
-    case 'review': return review(root);
-    case 'link': return click(button(root, /^(?:Skip|跳过)$/i));
-    case 'goal': return click(button(root, ACCOUNT_ONLY) || button(root, /^(?:Skip|跳过)$/i));
-    case 'leave': return click(button(root, /^Leave campaign creation$/i));
-    case 'settings': return settings(root, params);
-    case 'billing': return billing(root, params);
-    case 'payment': return payment(root, params);
+    case 'intro': return managedClick(root, 'intro.start', selectors);
+    case 'business': return website(root, params, selectors);
+    case 'review': return review(root, selectors);
+    case 'link': return managedClick(root, 'link.skip', selectors);
+    case 'goal': return managedClick(root, 'goal.account', selectors);
+    case 'leave': return managedClick(root, 'leave.confirm', selectors);
+    case 'settings': return settings(root, params, selectors);
+    case 'billing': return billing(root, params, selectors);
+    case 'payment': return payment(root, params, selectors);
     case 'terms': return click(find(root, CHECKBOX, TERMS), 'terms', 'terms');
     case 'pay': {
       const money = paymentAmount(root);
       if (!money) return blocked('amount-unconfirmed');
       return { ...click(button(root, /^(?:Pay now|立即付款)$/i), 'pay', 'pay'), ...money };
     }
-    case 'receipt': return click(button(root, /^(?:OK|Done|确定)$/i));
+    case 'receipt': return managedClick(root, 'receipt.dismiss', selectors);
     case 'created': return click(button(root, /^(?:Continue|Continue to your account|继续)$/i));
-    case 'tag': return click(button(root, TAG_LATER));
+    case 'tag': return managedClick(root, 'tag.later', selectors);
     case 'verification': return verification(root);
-    case 'identity': return identityForm(root, params);
+    case 'identity': return identityForm(root, params, selectors);
     default: return {};
   }
 }
@@ -477,7 +557,8 @@ function observedPage(request) {
   if (landing) {
     if (account.error && account.error !== 'identity-missing') return { stage: 'landing', ...account };
     const state = { stage: 'landing', identity: account.identity };
-    if (request.mode !== 'create' || !params.email) return state;
+    if (request.mode !== 'create' || !params.email || request.probeOnly) return state;
+    if (request.operation) return { ...state, error: 'operation-wrong-stage' };
     return { ...state, ...startSignup(root) };
   }
   const stage = WORKSPACE_PATH.test(url.pathname) ? 'workspace' : classify(root, signup, policy);
@@ -494,9 +575,11 @@ function observedPage(request) {
   else if (['billing', 'payment', 'terms'].includes(stage)) state.billing = 'required';
   if (['reviewing', 'verified', 'rejected', 'supplement'].includes(stage)) state.verification = stage;
   else if (['verification', 'identity'].includes(stage)) state.verification = 'required';
-  if (request.mode === 'check') return state;
+  if (request.mode === 'check' || request.probeOnly) return state;
   if (request.mode === 'create' && !params.email) return { ...state, error: 'identity-missing' };
-  return { ...state, ...nextAction(stage, root, params) };
+  const plan = request.operation ? standaloneAction(stage, root, params, request.operation, request.selectors)
+    : nextAction(stage, root, params, request.selectors);
+  return { ...state, ...plan };
 }
 
 function blockedAction(request, plan) {

@@ -4,15 +4,19 @@ import json
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
+from conftest import mock_environment_pages
 from openpyxl import load_workbook
 
 from client import ads, ads_catalog, ads_inputs, storage
 from client.ads_flow import Flow, Pause
 from client.ads_state import Checkpoint, find
+from client.hubstudio import Environments
 from client.storage import ClientError, vault
 from client.workflows.transport import Unconfirmed
 from contracts.ads_catalog import WORKFLOW_ID, graph_digest, normalize_graph
@@ -141,6 +145,7 @@ class Browser:
     def __init__(self, pages, *, interrupted=False):
         self.pages = iter(pages)
         self.actions = []
+        self.reads = []
         self.opens = []
         self.interrupted = interrupted
         self.refreshes = 0
@@ -157,6 +162,7 @@ class Browser:
         assert op == "page"
         params = payload["request"]
         if params["action"] == "read":
+            self.reads.append(payload)
             return {"identity": TARGET, "documentId": "doc", "onPolicy": True, **next(self.pages)}
         assert params["mode"] != "check"
         self.actions.append(params)
@@ -175,6 +181,182 @@ def flow(device, record, browser):
         clock=lambda: now[0],
         sleep=lambda sec: now.__setitem__(0, now[0] + sec),
     )
+
+
+def editable_record(device, task, *steps):
+    nodes = [{"id": "trigger", "label": "trigger", "data": {"type": "manual"}}]
+    nodes.extend(
+        {"id": f"node-{i}", "label": label, "data": data} for i, (label, data) in enumerate(steps)
+    )
+    ids = [node["id"] for node in nodes]
+    edges = [
+        {"source": a, "target": b, "sourceHandle": f"{a}-output-1", "targetHandle": f"{b}-input-1"}
+        for a, b in zip(ids, ids[1:])
+    ]
+    graph = normalize_graph({"schemaVersion": 2, "nodes": nodes[::-1], "edges": edges[::-1]})
+    record = Checkpoint(device.root, device.profile.device_id, task, "1.2.4", graph, True)
+    record.begin()
+    return record
+
+
+def test_editable_actions_follow_links_and_stop_at_last_step(device):
+    first = {"control": "business.website", "label": "Website URL"}
+    second = {"control": "business.next", "label": "Continue"}
+    record = editable_record(
+        device, request(website_url="example.test"), ("ads-action", first), ("ads-action", second)
+    )
+    business = {"stage": "business"}
+    browser = Browser([business, {**business, "needs": "website_url"}, business, business, business])
+    assert flow(device, record, browser).run()[0] == "completed"
+    assert [action["operation"] for action in browser.actions] == [first, second]
+    assert "selectors" not in browser.actions[0]
+    assert browser.actions[1]["selectors"] == {"business.website": "Website URL"}
+    assert [read["request"].get("probeOnly", False) for read in browser.reads] == [
+        True,
+        False,
+        False,
+        True,
+        False,
+    ]
+    assert browser.reads[1]["documentId"] == "doc"
+    assert browser.reads[1]["request"]["params"] == TARGET
+    assert browser.reads[2]["request"]["params"]["website_url"] == "https://example.test/"
+    assert record.state["graph_cursor"] == 2
+    assert "graph_pending" not in record.state
+
+
+def test_editable_builtin_overrides_reach_only_the_matched_scope(device):
+    controls = {"business.website": "Website URL"}
+    record = editable_record(
+        device,
+        request(website_url="example.test"),
+        ("ads-target", {}),
+        ("ads-business", {"actions": controls}),
+    )
+    business = {"stage": "business"}
+    browser = Browser([business, business, {"stage": "settings"}])
+    assert flow(device, record, browser).run()[0] == "completed"
+    assert [action["selectors"] for action in browser.actions] == [controls]
+    assert browser.reads[1]["request"]["selectors"] == controls
+    assert browser.reads[2]["request"]["params"] == TARGET
+
+
+def test_editable_last_billing_step_can_end_at_confirmed_creation_receipt(device):
+    record = editable_record(device, request(), ("ads-billing", {}))
+    receipt = {"stage": "created", "account": "created"}
+    browser = Browser([receipt, receipt])
+    assert flow(device, record, browser).run()[0] == "completed"
+    assert record.snapshot["account"] == "created"
+    assert record.state["created"] and record.state["graph_cursor"] == 1
+    assert not browser.actions
+
+
+def test_editable_reordered_steps_pause_before_any_detail_or_advance(device):
+    record = editable_record(device, request(), ("ads-settings", {}), ("ads-business", {}))
+    browser = Browser([{"stage": "business"}])
+    with pytest.raises(Pause, match="执行顺序"):
+        flow(device, record, browser).run()
+    assert not browser.actions
+    assert [read["request"] for read in browser.reads] == [
+        {"action": "read", "mode": "resume", "params": TARGET, "probeOnly": True}
+    ]
+
+
+@pytest.mark.parametrize("stage", ["billing", "payment", "identity"])
+def test_editable_omitted_sensitive_scope_never_sends_its_materials(device, stage):
+    record = editable_record(
+        device,
+        request(billing={"name": "private"}, identity={"full_name": "private"}),
+        ("ads-target", {}),
+        ("ads-review", {}),
+    )
+    browser = Browser([{"stage": stage}])
+    with pytest.raises(Pause, match="执行顺序"):
+        flow(device, record, browser).run()
+    assert not browser.actions
+    assert [read["request"]["params"] for read in browser.reads] == [TARGET]
+
+
+def test_editable_explicit_fill_recovers_from_readback_without_replay(device):
+    operation = {"control": "business.website", "label": "Website URL"}
+    business = {"stage": "business"}
+    record = editable_record(device, request(website_url="example.test"), ("ads-action", operation))
+    browser = Browser([business, business], interrupted=True)
+    with pytest.raises(Unconfirmed):
+        flow(device, record, browser).run()
+    assert len(browser.actions) == 1
+    restored = Checkpoint.restore(device.root, find(device.root, record.owner, record.task.task_id))
+    assert restored.state["graph_pending"] == "node-0"
+    browser = Browser([business, business])
+    with pytest.raises(Unconfirmed, match="阻止重复执行"):
+        flow(device, restored, browser).run()
+    assert not browser.actions
+    browser = Browser([business, {**business, "operationDone": True}])
+    assert flow(device, restored, browser).run()[0] == "completed"
+    assert not browser.actions and "graph_pending" not in restored.state
+
+
+def test_editable_check_uses_only_read_only_classification(device):
+    record = editable_record(
+        device,
+        request("check"),
+        ("ads-action", {"control": "business.website", "label": "Website URL"}),
+    )
+    browser = Browser([{"stage": "verification", "verification": "required"}])
+    assert flow(device, record, browser).run()[0] == "completed"
+    assert [read["request"] for read in browser.reads] == [
+        {"action": "read", "mode": "check", "params": TARGET, "probeOnly": True}
+    ]
+    assert not browser.actions
+
+
+def test_editable_payment_frame_material_is_bound_to_observed_document(device):
+    record = editable_record(
+        device,
+        request(billing={"card_number": "4111111111111111", "expiry": "12/99", "cvv": "123"}),
+        ("ads-billing", {}),
+    )
+    payment = {"stage": "payment", "paymentDocument": "frame"}
+    browser = Browser(
+        [
+            payment,
+            {**payment, "needs": "billing"},
+            {"stage": "loading", "error": "page-changed"},
+            {"stage": "manual"},
+        ]
+    )
+    with pytest.raises(Pause):
+        flow(device, record, browser).run()
+    assert not browser.actions
+    detail = browser.reads[2]
+    assert (detail["documentId"], detail["paymentDocument"]) == ("doc", "frame")
+    assert detail["request"]["params"]["billing"]["card_number"] == "4111111111111111"
+    assert all(
+        "billing" not in read["request"]["params"] for read in [*browser.reads[:2], browser.reads[3]]
+    )
+
+
+def test_editable_builtin_payment_still_requires_exact_grant_and_persists_intent(device):
+    record = editable_record(
+        device, request(actions=["pay"]), ("ads-verification", {}), ("ads-review", {})
+    )
+    payment = {"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.51", "currency": "USD"}
+    browser = Browser([{"stage": "pay"}, payment])
+    with pytest.raises(Pause, match="金额或币种"):
+        flow(device, record, browser).run()
+    assert not browser.actions
+    granted = {**payment, "amount": "2.50"}
+    browser = Browser([{"stage": "pay"}, granted], interrupted=True)
+    with pytest.raises(Unconfirmed):
+        flow(device, record, browser).run()
+    assert [action["permit"] for action in browser.actions] == ["pay"]
+    restored = Checkpoint.restore(device.root, find(device.root, record.owner, record.task.task_id))
+    assert restored.state["pending"] == "pay"
+    assert restored.state["used"] == ["pay"]
+    receipt = {"stage": "receipt"}
+    browser = Browser([receipt, receipt, {"stage": "verified"}])
+    assert flow(device, restored, browser).run()[0] == "verified"
+    assert all("permit" not in action for action in browser.actions)
 
 
 @pytest.mark.parametrize(
@@ -264,8 +446,8 @@ def test_client_public_entry_uses_read_only_and_sanitized_history(device, monkey
     hub = SimpleNamespace(close=lambda code, expected: closed.append(code))
 
     @contextmanager
-    def session(hub, code, resume_marker=None):
-        yield browser, SimpleNamespace(marker="launch")
+    def session(hub, code, *, resume_marker=None, expected_team=None):
+        yield browser, SimpleNamespace(group_code=expected_team or "", marker="launch")
 
     monkeypatch.setattr(ads.ads_browser, "session", session)
     result = ads.execute(device.root, request("check"), hub=hub)
@@ -295,6 +477,58 @@ def test_batch_keeps_queued_input_when_reviews_hold_slots(device, monkeypatch):
         ads.run_batch(device.root, [first, second], lambda _: None, lambda: False)
 
 
+def test_form_keeps_selected_team_on_launch_and_resume(device, monkeypatch):
+    from test_client_ui import settle
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from client.hubstudio.api import Row
+    from client.tasks import journal
+    from client.tasks.resources import Sample
+    from client.ui import Page, Window
+
+    app = QApplication.instance() or QApplication(["ads-team"])
+    window = Window(device.root)
+    mock_environment_pages(window, monkeypatch, lambda **_: [])
+    monkeypatch.setattr(ads.ads_browser.bundle, "prepare", lambda _: device.root)
+    monkeypatch.setattr(window.monitor, "read", lambda **kw: Sample(5, 4096, 8192))
+    monkeypatch.setattr(journal, "flush", lambda *_: 0)
+    calls = []
+
+    def switched(path, body, **kwargs):
+        calls.append(path)
+        assert path == "env/list" and body["containerCodes"] == ["10001"]
+        return {"list": [{"containerCode": "10001", "groupCode": "other-team"}], "total": 1}
+
+    monkeypatch.setattr(window.hub.api, "_request", switched)
+    window.hub.api.groups["10001"] = "other-team"
+    try:
+        window.show_page(Page.ADS)
+        settle(app, window)
+        view = window.ads
+        row = Row("10001", "搜索结果", "已关闭", "", "打开", team="selected-team")
+        assert view.env.select_row(row)
+        view.task_id.setText("local-01")
+        view.mode.setCurrentIndex(view.mode.findData("check"))
+        view.cid.setText(TARGET["cid"])
+        assert view.run.isEnabled()
+        view.run.click()
+        settle(app, window)
+        [result] = ads.history(device.root)
+        assert result["status"] == "paused" and "团队已切换" in result["message"]
+        assert "selected-team" not in str(result)
+        assert window.hub.api.groups == {"10001": "other-team"}
+        restarted = Environments(device.root)
+        monkeypatch.setattr(restarted.api, "_request", switched)
+        resumed = ads.resume(device.root, "local-01", hub=restarted)
+        assert resumed["status"] == "paused" and "团队已切换" in resumed["message"]
+        assert calls == ["env/list", "env/list"] and not storage.holds(device.root)
+    finally:
+        window.shutdown()
+        window.close()
+
+
 def test_desktop_members_and_admin_see_their_own_controls(device, monkeypatch):
     from test_client_ui import settle
 
@@ -307,8 +541,8 @@ def test_desktop_members_and_admin_see_their_own_controls(device, monkeypatch):
     app = QApplication.instance() or QApplication(["ads-ui"])
     window = Window(device.root)
     try:
-        monkeypatch.setattr(
-            window.hub, "refresh", lambda **_: [Row("10001", "测试", "已关闭", "", "打开")]
+        mock_environment_pages(
+            window, monkeypatch, lambda **_: [Row("10001", "测试", "已关闭", "", "打开")]
         )
         window.show()
         window.show_page(5)
@@ -357,6 +591,170 @@ def test_desktop_members_and_admin_see_their_own_controls(device, monkeypatch):
         window.close()
 
 
+def test_admin_can_debug_by_environment_id_when_list_is_unavailable(device, monkeypatch):
+    from test_client_ui import settle
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QInputDialog
+
+    from client.ui import Page, Window
+
+    device.catalog["role"] = "admin"
+    ads_catalog.sync(device.root)
+    app = QApplication.instance() or QApplication(["ads-editor"])
+    window = Window(device.root)
+    calls = []
+    answers = iter([("10001", False), ("invalid", True), (" 10001 ", True)])
+
+    def unavailable(**_):
+        raise ClientError("Hubstudio 请求超时")
+
+    def open_editor(root, environment, *, expected_team, ready, stop):
+        calls.append((root, environment, expected_team))
+
+    mock_environment_pages(window, monkeypatch, unavailable)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_: next(answers))
+    monkeypatch.setattr(ads, "open_editor", open_editor)
+    try:
+        window.show()
+        window.show_page(Page.ADS)
+        settle(app, window)
+        view = window.ads
+        assert view.editor.isEnabled() and not view.env.currentData()
+        assert not view.run.isEnabled()
+        view.editor.click()
+        assert not calls
+        view.editor.click()
+        assert not calls and "有效" in view.editor_notice.text()
+        view.editor.click()
+        settle(app, window)
+        assert calls == [(device.root, "10001", "")]
+        assert not view.run.isEnabled()
+    finally:
+        window.shutdown()
+        window.close()
+
+
+@pytest.mark.parametrize("cancel_during", ["permission", "preflight", "launch", "timeout"])
+def test_admin_editor_cancel_checks_start_boundary_and_retains_launch_state(
+    device, monkeypatch, cancel_during
+):
+    device.catalog["role"] = "admin"
+    cancelled = Event()
+    requests = []
+    hub = Environments(device.root)
+    monkeypatch.setattr(ads, "controller", lambda _: hub)
+    monkeypatch.setattr(ads.ads_browser.bundle, "prepare", lambda _: device.root)
+    monkeypatch.setattr(
+        "client.hubstudio.process_identity", lambda pid, marker: 100.0 if pid == 42 else None
+    )
+
+    def sync(_):
+        if cancel_during == "permission":
+            cancelled.set()
+        return device.catalog
+
+    def handle(request):
+        end = request.url.path.rsplit("/", 1)[-1]
+        requests.append(end)
+        if end == "list":
+            data = {"list": [{"containerCode": "10001"}], "total": 1}
+        elif end == "all-browser-status":
+            if cancel_during == "preflight":
+                cancelled.set()
+            opened = cancel_during == "launch" and "start" in requests
+            data = {
+                "containers": [
+                    {
+                        "containerCode": "10001",
+                        "status": 0 if opened else 3,
+                        "pid": 42 if opened else None,
+                    }
+                ]
+            }
+        else:
+            assert end == "start"
+            cancelled.set()
+            if cancel_during == "timeout":
+                raise httpx.ReadTimeout("synthetic lost launch response")
+            data = {"containerCode": "10001", "debuggingPort": 12345}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    monkeypatch.setattr(ads_catalog, "sync", sync)
+    hub.api._transport = httpx.MockTransport(handle)
+    error = "请求超时" if cancel_during == "timeout" else "已取消打开"
+    with pytest.raises(ClientError, match=error):
+        ads.open_editor(device.root, "10001", stop=cancelled.is_set)
+    holds = storage.holds(device.root)
+    if cancel_during == "permission":
+        assert not requests and not holds
+    elif cancel_during == "preflight":
+        assert requests == ["list", "all-browser-status"] and not holds
+    else:
+        assert requests == ["list", "all-browser-status", "start", "all-browser-status"]
+        assert holds["10001"].state == ("OWNED" if cancel_during == "launch" else "CHECK")
+
+
+def test_admin_editor_stop_remains_visible_when_form_scrolls(device, monkeypatch):
+    from test_client_ui import settle
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QScrollArea
+
+    from client.hubstudio.api import Row
+    from client.ui import Page, Window
+
+    device.catalog["role"] = "admin"
+    ads_catalog.sync(device.root)
+    app = QApplication.instance() or QApplication(["ads-editor-stop"])
+    window = Window(device.root)
+    entered = Event()
+    release = Event()
+
+    def open_editor(root, environment, *, expected_team, ready, stop):
+        ready("正在等待 HubStudio 启动浏览器…")
+        entered.set()
+        assert release.wait(2)
+        assert stop()
+        ready("这条已排队的进度不应覆盖停止状态")
+
+    rows = [Row("10001", "测试", "已关闭", "", "打开")]
+    mock_environment_pages(window, monkeypatch, lambda **_: rows)
+    monkeypatch.setattr(ads, "open_editor", open_editor)
+    try:
+        window.resize(940, 520)
+        window.show()
+        window.show_page(Page.ADS)
+        settle(app, window)
+        view = window.ads
+        view.choose_environment("10001")
+        view.editor.click()
+        assert entered.wait(1)
+        app.processEvents()
+        assert view.editor_stop.isVisible() and view.editor_stop.isEnabled()
+        assert "启动浏览器" in view.editor_notice.text() and "已用时" in view.editor_notice.text()
+        assert view.form.isEnabled() and not view.run.isEnabled() and not window.login_button.isEnabled()
+
+        area = window._page_widgets[Page.ADS].findChild(QScrollArea)
+        scrollbar = area.verticalScrollBar()
+        position = view.editor_stop.mapToGlobal(view.editor_stop.rect().topLeft())
+        assert scrollbar.maximum() > 0
+        scrollbar.setValue(scrollbar.maximum())
+        app.processEvents()
+        assert view.editor_stop.mapToGlobal(view.editor_stop.rect().topLeft()) == position
+        view.editor_stop.click()
+        view.editor_progress.emit("已排队的进度")
+        app.processEvents()
+        assert not view.editor_stop.isEnabled() and "正在结束" in view.editor_notice.text()
+        release.set()
+        settle(app, window)
+        assert view.editor_stop.isHidden() and "调试已结束" in view.editor_notice.text()
+    finally:
+        release.set()
+        window.shutdown()
+        window.close()
+
+
 def test_ads_form_shared_fields_overrides_and_read_only_mode(device, monkeypatch):
     from test_client_ui import settle
 
@@ -371,7 +769,7 @@ def test_ads_form_shared_fields_overrides_and_read_only_mode(device, monkeypatch
     window = Window(device.root)
     try:
         rows = [Row("10001", "测试", "已关闭", "", "打开")]
-        monkeypatch.setattr(window.hub, "refresh", lambda **_: rows)
+        mock_environment_pages(window, monkeypatch, lambda **_: rows)
         window.show()
         window.show_page(Page.ADS)
         settle(app, window)
@@ -482,10 +880,10 @@ def test_ads_import_and_steps_share_the_current_accounts_history(device, monkeyp
     from client.ui.ads import Source
 
     @contextmanager
-    def session(hub, code, resume_marker=None):
+    def session(hub, code, *, resume_marker=None, expected_team=None):
         yield (
             Browser([{"stage": "verified", "verification": "verified"}]),
-            SimpleNamespace(marker="test"),
+            SimpleNamespace(group_code=expected_team or "", marker="test"),
         )
 
     path = device.root / "ads.json"
@@ -500,7 +898,7 @@ def test_ads_import_and_steps_share_the_current_accounts_history(device, monkeyp
     monkeypatch.setattr(journal, "flush", lambda *_: 0)
     app = QApplication.instance() or QApplication(["ads-import"])
     window = Window(device.root)
-    monkeypatch.setattr(window.hub, "refresh", lambda **_: [Row("10001", "测试", "已关闭", "", "打开")])
+    mock_environment_pages(window, monkeypatch, lambda **_: [Row("10001", "测试", "已关闭", "", "打开")])
     monkeypatch.setattr(window.hub, "close", lambda *args, **kwargs: None)
     monkeypatch.setattr(window.monitor, "read", lambda **kw: Sample(5, 4096, 8192))
     try:

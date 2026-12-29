@@ -1,8 +1,19 @@
 """Searchable HubStudio environment selection shared by the task forms."""
 
+from dataclasses import replace
 from html import escape
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QPoint, QSignalBlocker, QSize, Qt
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QPoint,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -13,10 +24,11 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QVBoxLayout,
+    QWidget,
 )
 
-from ..hubstudio.api import Row
-from .controls import Choice, icon, input_box, label, line
+from ..hubstudio.api import ENVIRONMENT_PAGE_SIZE, Row
+from .controls import Choice, button, icon, input_box, label, line
 from .environments import matches
 
 
@@ -126,9 +138,20 @@ class _ResultDelegate(QStyledItemDelegate):
 class EnvironmentPicker(Choice):
     """Keep the selected environment independent of the live search and highlighted result."""
 
+    remote_requested = Signal(str, int)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._rows: list[Row] = []
+        self._table_rows: list[Row] = []
+        self._remote = False
+        self._remote_request: tuple[str, int] | None = None
+        self._remote_pending = False
+        self._remote_pages = 1
+        self._search_delay = QTimer(self)
+        self._search_delay.setSingleShot(True)
+        self._search_delay.setInterval(250)
+        self._search_delay.timeout.connect(lambda: self._request_remote(1))
         self.setAccessibleName("HubStudio 环境")
         self.setPlaceholderText("搜索环境名称或 ID")
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -166,10 +189,22 @@ class EnvironmentPicker(Choice):
         self.empty = label("", "muted")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty, 1)
-        self.search.textChanged.connect(self._filter)
-        self.search.returnPressed.connect(lambda: self._pick(self.results.currentIndex()))
+        self.pager = QWidget(self.popup)
+        pager_layout = QVBoxLayout(self.pager)
+        pager_layout.setContentsMargins(0, 0, 0, 0)
+        self.previous_page = button("上一页")
+        self.page_label = label("", "muted")
+        self.next_page = button("下一页")
+        line(pager_layout, self.previous_page, None, self.page_label, None, self.next_page)
+        layout.addWidget(self.pager)
+        self.pager.hide()
+        self.previous_page.clicked.connect(lambda: self._turn_page(-1))
+        self.next_page.clicked.connect(lambda: self._turn_page(1))
+        self.search.textChanged.connect(self._search_changed)
+        self.search.returnPressed.connect(self._accept_search)
         self.results.clicked.connect(self._pick)
         self.currentIndexChanged.connect(self._tooltip)
+        self.popup.installEventFilter(self)
 
     def initStyleOption(self, option):
         super().initStyleOption(option)
@@ -190,22 +225,150 @@ class EnvironmentPicker(Choice):
         option.currentText = name + suffix if name != "…" else row.code
 
     def set_rows(self, rows):
-        available = [row for row in rows if row.action == "打开" and row.state == "已关闭"]
-        if available == self._rows:
+        rows = tuple(rows)
+        available = [row for row in rows if self._selectable(row)]
+        changed = available != self._table_rows
+        self._table_rows = available
+        self._rebuild(self._selection_after(rows))
+        if changed and not self._remote and self.popup.isVisible():
+            self._filter(self.search.text(), self.results.currentIndex().data(Qt.ItemDataRole.UserRole))
+
+    @staticmethod
+    def _selectable(row: Row) -> bool:
+        return row.action == "打开" and row.state == "已关闭"
+
+    def current_row(self) -> Row | None:
+        index = self.currentIndex()
+        return self._rows[index] if 0 <= index < len(self._rows) else None
+
+    def select_row(self, row: Row) -> bool:
+        if not self._selectable(row):
+            return False
+        if not self._remote and not any(option.code == row.code for option in self._table_rows):
+            return False
+        own = self.current_row()
+        if self._remote and own and own.code == row.code and own.team and not row.team:
+            row = replace(row, team=own.team)
+        self._rebuild(row)
+        return True
+
+    def _selection_after(self, rows) -> Row | None:
+        selected = self.current_row()
+        if not selected:
+            return None
+        if (
+            self._remote
+            and selected.team
+            and any(row.team and row.team != selected.team for row in rows)
+        ):
+            return None
+        matching = next((row for row in rows if row.code == selected.code), None)
+        if matching is None:
+            return selected if self._remote else None
+        if not self._selectable(matching):
+            return None
+        if self._remote and selected.team and not matching.team:
+            return replace(matching, team=selected.team)
+        return matching
+
+    def _rebuild(self, selected: Row | None):
+        code = selected.code if selected else None
+        options = [
+            selected if selected and option.code == code else option for option in self._table_rows
+        ]
+        if self._remote and selected and not any(option.code == code for option in options):
+            options.append(selected)
+        if options == self._rows:
+            self.setCurrentIndex(self.findData(code) if code else -1)
             return
-        code = self.currentData()
-        old = self.currentIndex()
-        self._rows = available
+        old_index, old_code = self.currentIndex(), self.currentData()
+        self._rows = options
         with QSignalBlocker(self):
             self.clear()
-            for row in available:
+            for row in options:
                 self.addItem(f"{row.name} · {row.code}", row.code)
             self.setCurrentIndex(self.findData(code) if code else -1)
-        if old != self.currentIndex():
+        if old_index != self.currentIndex() or old_code != self.currentData():
             self.currentIndexChanged.emit(self.currentIndex())
         self._tooltip()
+
+    def set_remote(self):
+        if self._remote:
+            return
+        self._remote = True
+        self.search.setPlaceholderText("查询环境名称、ID、#序号或 IP")
         if self.popup.isVisible():
-            self._filter(self.search.text(), self.results.currentIndex().data(Qt.ItemDataRole.UserRole))
+            self._request_remote(1)
+
+    def set_remote_results(self, query: str, page: int, rows: list[Row], total: int, error: str = ""):
+        if (
+            not self._remote_pending
+            or not self.popup.isVisible()
+            or self._remote_request != (query, page)
+        ):
+            return
+        self._remote_pending = False
+        if not error:
+            self._rebuild(self._selection_after(rows))
+        eligible = [row for row in rows if self._selectable(row)] if not error else []
+        self._results.update(eligible, "")
+        self.results.setVisible(bool(eligible))
+        self.empty.setVisible(not eligible)
+        self.empty.setText(error or ("当前页没有已关闭的可用环境" if total else "没有匹配的环境"))
+        self.summary.setText(f"本页可选 {len(eligible)} 个" if not error else "")
+        self._remote_pages = max(page, (total + ENVIRONMENT_PAGE_SIZE - 1) // ENVIRONMENT_PAGE_SIZE)
+        self.page_label.setText(f"第 {page} / {self._remote_pages} 页")
+        self.previous_page.setEnabled(page > 1)
+        self.next_page.setEnabled(not error and page < self._remote_pages)
+        self.pager.setVisible(self._remote_pages > 1)
+        selected = self.currentData()
+        index = next((i for i, row in enumerate(eligible) if row.code == selected), -1)
+        if index < 0 and query and eligible:
+            index = 0
+        self.results.setCurrentIndex(self._results.index(index))
+        if index < 0:
+            self.results.scrollToTop()
+
+    def _show_remote_loading(self):
+        self._results.update([], "")
+        self.results.hide()
+        self.empty.setText("正在查询 HubStudio 环境…")
+        self.empty.show()
+        self.summary.clear()
+        self.previous_page.setEnabled(False)
+        self.next_page.setEnabled(False)
+
+    def _search_changed(self, query):
+        if not self._remote:
+            self._filter(query)
+        elif self.popup.isVisible():
+            self._remote_request = None
+            self._remote_pending = False
+            self.pager.hide()
+            self._show_remote_loading()
+            self._search_delay.start()
+
+    def _accept_search(self):
+        if self._remote and self._search_delay.isActive():
+            self._request_remote(1)
+        else:
+            self._pick(self.results.currentIndex())
+
+    def _request_remote(self, page):
+        if not self.popup.isVisible() or not self.isEnabled():
+            return
+        self._search_delay.stop()
+        query = self.search.text().strip()
+        self._remote_request = (query, page)
+        self._remote_pending = True
+        self._show_remote_loading()
+        self.remote_requested.emit(query, page)
+
+    def _turn_page(self, change):
+        if self._remote_request is not None and not self._remote_pending:
+            page = self._remote_request[1] + change
+            if 1 <= page <= self._remote_pages:
+                self._request_remote(page)
 
     def _tooltip(self):
         index = self.currentIndex()
@@ -232,6 +395,12 @@ class EnvironmentPicker(Choice):
     def _pick(self, index):
         if not index.isValid() or not self.isEnabled():
             return
+        if self._remote:
+            if 0 <= index.row() < len(self._results.rows) and self.select_row(
+                self._results.rows[index.row()]
+            ):
+                self.hidePopup()
+            return
         source = self.findData(index.data(Qt.ItemDataRole.UserRole))
         if source >= 0:
             self.setCurrentIndex(source)
@@ -242,17 +411,24 @@ class EnvironmentPicker(Choice):
             return
         with QSignalBlocker(self.search):
             self.search.clear()
-        self._filter("", self.currentData())
+        if self._remote:
+            self.pager.hide()
+            self._show_remote_loading()
+        else:
+            self._filter("", self.currentData())
         screen = self.screen().availableGeometry()
         origin = self.mapToGlobal(QPoint())
         bottom = origin.y() + self.height() + 4
         above, below = origin.y() - screen.top() - 4, screen.bottom() - bottom
         width = min(max(self.width(), 472), screen.width())
-        height = min(62 + min(6, max(len(self._rows), 1)) * 56, max(above, below))
+        popup_height = 96 + 6 * 56 if self._remote else 62 + min(6, max(len(self._rows), 1)) * 56
+        height = min(popup_height, max(above, below))
         left = max(screen.left(), min(origin.x(), screen.right() - width + 1))
         top = bottom if below >= height else origin.y() - height - 4
         self.popup.setGeometry(left, top, width, height)
         self.popup.show()
+        if self._remote:
+            self._request_remote(1)
         if self.results.currentIndex().isValid():
             self.results.scrollTo(
                 self.results.currentIndex(), QAbstractItemView.ScrollHint.PositionAtCenter
@@ -288,6 +464,10 @@ class EnvironmentPicker(Choice):
             super().keyPressEvent(event)
 
     def eventFilter(self, obj, event):
+        if obj is self.popup and self._remote and event.type() == QEvent.Type.Hide:
+            self._search_delay.stop()
+            self._remote_request = None
+            self._remote_pending = False
         if obj is self.search and event.type() == QEvent.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
                 self.hidePopup()

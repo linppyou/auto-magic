@@ -54,6 +54,7 @@ class Request:
     business_key: str = field(repr=False)
     display_name: str = field(repr=False)
     group: str = field(default="", repr=False)
+    expected_team: str | None = field(default=None, repr=False, kw_only=True)
     run_id: str = field(default_factory=lambda: uuid4().hex, init=False)
 
     def validate(self):
@@ -208,6 +209,7 @@ def _execute(hub, request, result, progress, on_step, before_open):
         with hub.preview_session(
             request.code,
             extension,
+            expected_team=request.expected_team or None,
             before_open=allowed,
             on_open=lambda: begin("open"),
             on_close=lambda: begin("close"),

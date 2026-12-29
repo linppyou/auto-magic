@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from conftest import mock_environment_pages
+from test_ads_signup_live import browser_session as browser_session
 from test_ads_signup_live import chromium as chromium
 from test_ads_signup_live import prepared_tab
 from test_delivery import system as system
@@ -56,16 +58,18 @@ def test_desktop_form_to_packaged_extension_and_console(
             return bridge.send(op, **payload)
 
     @contextmanager
-    def session(hub, code, resume_marker=None):
+    def session(hub, code, *, resume_marker=None, expected_team=None):
         assert code == expected
-        yield FixtureBrowser(), SimpleNamespace(marker="temporary")
+        yield FixtureBrowser(), SimpleNamespace(group_code=expected_team or "", marker="temporary")
 
     monkeypatch.setattr(ads_browser, "session", session)
     app = QApplication.instance() or QApplication([])
     window = Window(system.data)
     fake = TestHub()
     window.hub.api = LocalAPI(transport=httpx.MockTransport(fake))
-    monkeypatch.setattr(window.hub, "refresh", lambda **kw: [Row("10001", "测试", "已关闭", "", "打开")])
+    mock_environment_pages(
+        window, monkeypatch, lambda **kw: [Row("10001", "测试", "已关闭", "", "打开")]
+    )
     monkeypatch.setattr(window.hub, "close", lambda *args, **kwargs: "closed")
     monkeypatch.setattr(window.monitor, "read", lambda **kwargs: Sample(5, 4096, 8192))
 
@@ -169,8 +173,8 @@ def test_published_flow_heartbeat_late_member_and_rollback(system, tmp_path, mon
             }
 
     @contextmanager
-    def session(hub, code, resume_marker=None):
-        yield Browser(), SimpleNamespace(marker="marker")
+    def session(hub, code, *, resume_marker=None, expected_team=None):
+        yield Browser(), SimpleNamespace(group_code=expected_team or "", marker="marker")
 
     monkeypatch.setattr(ads_browser, "session", session)
     result = ads.resume(member, task.task_id, hub=SimpleNamespace(close=lambda *a, **kw: None))

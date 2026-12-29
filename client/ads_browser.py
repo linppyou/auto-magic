@@ -172,25 +172,46 @@ class Bridge:
 
 
 @contextmanager
-def session(hub: Environments, code: str, *, resume_marker: str | None = None):
+def session(
+    hub: Environments,
+    code: str,
+    *,
+    resume_marker: str | None = None,
+    expected_team: str | None = None,
+    check_cancelled: Callable[[], None] = lambda: None,
+    progress: Callable[[str], None] = lambda _: None,
+):
     """Return a verified port and exclusive environment, keeping the session open on pause."""
     with hub.workflow(code):
+        check_cancelled()
         extension = bundle.prepare(hub.data_dir).resolve()
         if str(extension).startswith(("\\\\", "//")) or any(c in str(extension) for c in ',"\r\n'):
             raise ClientError("插件目录无效。")
+        check_cancelled()
         hold = storage.holds(hub.data_dir).get(code)
         if hold:
-            hub.refresh(reload=True)
-            hold = storage.holds(hub.data_dir).get(code)
+            hold = hub.refresh_hold(code, expected_team=expected_team or "")
+            check_cancelled()
         if hold:
-            if hold.marker != resume_marker or code not in hub.names:
+            if hold.marker != resume_marker:
                 raise ClientError("此环境已被占用，请从原任务继续，或先在 HubStudio 核对。")
             port = _recover_port(hold, extension)
             hub._ports[hold.marker] = port
         else:
-            hold, port = hub._open(code, extension=extension)
+
+            def before_launch():
+                check_cancelled()
+                progress("正在等待 HubStudio 启动浏览器…")
+                check_cancelled()
+
+            hold, port = hub._open(
+                code, extension=extension, expected_team=expected_team, on_open=before_launch
+            )
         if not hold or not port:
             raise ClientError("未能确认开户浏览器连接，请在 HubStudio 核对。")
+        check_cancelled()
+        progress("正在连接 Automa 扩展…")
+        check_cancelled()
 
         def guard():
             hub.check_preview(code, port, expected=hold)
