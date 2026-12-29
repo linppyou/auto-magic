@@ -166,30 +166,39 @@ def _run(data_dir: Path, api, device_id: str, progress, manual: bool):
         if shutil.disk_usage(install).free < required:
             raise OSError("磁盘空间不足")
         try:
-            with FileLock(data_dir / "operation.lock", timeout=0):
+            with FileLock(data_dir / "workflow.lock", timeout=0):
                 if not storage.is_idle(data_dir):
-                    return waiting(
-                        f"{task['version']} 已就绪，等待关闭本机持有的环境。\n{task['changelog']}"
-                    )
+                    # The fixed Windows launcher and updater import this package
+                    # but do not ship the HubStudio controller.
+                    from client.hubstudio import Environments
+
+                    progress(f"{task['version']} 已就绪，正在复核本机环境占用…")
+                    Environments(data_dir).reconcile_holds_for_update()
                 # Keep the lock until switch.json blocks all future environment changes.
-                try:
-                    fresh = _target(api, root)
-                except httpx.HTTPError:
-                    return waiting("暂时无法复查发布状态，保留当前版本。")
-                if not fresh or any(
-                    fresh[k] != target[k] for k in ("release_id", "revision", "sha256", "version")
-                ):
-                    return waiting("目标已变更，稍后重新检查。")
-                atomic_json(folder / "metadata.json", task.pop("metadata"))
-                task.pop("changelog")
-                record(data_dir, task, "INSTALLING")
-                atomic_json(marker, dict(task, phase="READY"))
-                try:
-                    spawn([str(install / "Updater.exe"), "--apply"])
-                except OSError:
-                    marker.unlink()
-                    raise
-                return "EXIT"
+                with FileLock(data_dir / "operation.lock", timeout=0):
+                    if not storage.is_idle(data_dir):
+                        return waiting(
+                            f"{task['version']} 已就绪，请关闭本机持有的环境，"
+                            f"或在 HubStudio 核实待检查环境后刷新。\n{task['changelog']}"
+                        )
+                    try:
+                        fresh = _target(api, root)
+                    except httpx.HTTPError:
+                        return waiting("暂时无法复查发布状态，保留当前版本。")
+                    if not fresh or any(
+                        fresh[k] != target[k] for k in ("release_id", "revision", "sha256", "version")
+                    ):
+                        return waiting("目标已变更，稍后重新检查。")
+                    atomic_json(folder / "metadata.json", task.pop("metadata"))
+                    task.pop("changelog")
+                    record(data_dir, task, "INSTALLING")
+                    atomic_json(marker, dict(task, phase="READY"))
+                    try:
+                        spawn([str(install / "Updater.exe"), "--apply"])
+                    except OSError:
+                        marker.unlink()
+                        raise
+                    return "EXIT"
         except Timeout:
             return waiting("正在操作环境，空闲后自动升级。")
     except (ValueError, BadZipFile, OSError, httpx.HTTPError) as exc:

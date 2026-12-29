@@ -41,6 +41,18 @@ def process_identity(pid: int | None, marker: str) -> float | None:
     return None
 
 
+def _original_process_exited(hold: Hold) -> bool:
+    if not hold.pid:
+        return False
+    try:
+        created = psutil.Process(hold.pid).create_time()
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, OSError):
+        return False
+    return hold.created is not None and created != hold.created
+
+
 def _listening(conn, port: int) -> bool:
     return (
         conn.status == psutil.CONN_LISTEN
@@ -349,6 +361,24 @@ class Environments:
                 self.refresh_hold(code, expected_team=hold.group_code, expected=hold)
             except ClientError:
                 # An off-page environment may belong to a different current team.
+                continue
+
+    def reconcile_holds_for_update(self) -> None:
+        """Release confirmed closed instances while the updater holds workflow.lock."""
+        for code, hold in storage.holds(self.data_dir).items():
+            # A launch with no confirmed process may still be starting in HubStudio.
+            if hold.state not in ("OWNED", "CLOSING", "CHECK") or not _original_process_exited(hold):
+                continue
+            try:
+                team = self.api.authorize_environment(code, hold.group_code)
+                status = self.api.statuses([code], expected_team=team)[code]
+                if status.code != self.api.config.closed or status.pid:
+                    continue
+                with storage.operation(self.data_dir):
+                    if storage.holds(self.data_dir).get(code) == hold and _original_process_exited(hold):
+                        self._release(hold)
+            except ClientError:
+                # Keep the hold when the team, status, or local ownership cannot be verified.
                 continue
 
     @contextmanager

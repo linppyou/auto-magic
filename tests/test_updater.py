@@ -1,14 +1,17 @@
 """Update trust, file safety, interruption and retry behavior."""
 
 import json
+import os
 import shutil
+from dataclasses import replace
 from uuid import uuid4
 from zipfile import ZipFile
 
 import httpx
 import pytest
+from filelock import FileLock
 
-from client import storage, updater
+from client import hubstudio, storage, updater
 from client.updater import state, switch
 from contracts.release import verify_bundle, version_tuple
 from deploy.release import initialize, sign
@@ -126,6 +129,121 @@ def test_preflight_failures(sample, tmp_path, monkeypatch, fault):
         assert db.execute("SELECT stage FROM attempts").fetchone()[0] == (
             "WAITING_IDLE" if waiting else "FAILED"
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy_closed",
+        "reused_pid",
+        "checked_closed",
+        "active_process",
+        "inaccessible_process",
+        "open",
+        "closed_with_pid",
+        "missing",
+        "duplicate",
+        "team_changed",
+        "status_team_changed",
+        "offline",
+        "changed_hold",
+        "opening",
+        "unknown_pid",
+        "running_workflow",
+    ],
+)
+def test_update_reconciles_only_confirmed_closed_holds(sample, tmp_path, monkeypatch, case):
+    root, package, raw = sample
+    data = tmp_path / "data"
+    storage.initialize(data)
+    process = hubstudio.psutil.Process(os.getpid())
+    hold = storage.Hold("team", "23", "recorded", "OWNED", process.pid, process.create_time())
+    if case != "active_process":
+        hold = replace(hold, pid=2**31 - 1)
+    if case == "reused_pid":
+        hold = replace(hold, pid=process.pid, created=process.create_time() - 300)
+    if case == "inaccessible_process":
+
+        def denied(pid):
+            raise hubstudio.psutil.AccessDenied(pid)
+
+        monkeypatch.setattr(hubstudio.psutil, "Process", denied)
+    if case == "legacy_closed":
+        hold = replace(hold, group_code="")
+    if case in {"checked_closed", "unknown_pid"}:
+        hold = replace(hold, state="CHECK", pid=None if case == "unknown_pid" else hold.pid)
+    if case == "opening":
+        hold = replace(hold, state="OPENING", pid=None)
+    storage.set_hold(data, hold)
+    replacement = replace(hold, marker="replacement")
+    hub_requests = []
+
+    def hub_response(request):
+        assert request.method == "POST" and "Authorization" not in request.headers
+        payload = json.loads(request.content)
+        with storage.operation(data):
+            # Local API requests must never be made under the operation lock.
+            if case == "changed_hold" and request.url.path.endswith("all-browser-status"):
+                storage.set_hold(data, replacement)
+        hub_requests.append(request.url.path)
+        if request.url.path == "/api/v1/env/list":
+            assert payload == {"current": 1, "size": 5, "containerCodes": ["23"]}
+            if case == "offline":
+                raise httpx.ConnectError("HubStudio offline")
+            row = {"containerCode": "23"}
+            if case != "legacy_closed":
+                row["groupCode"] = "different" if case == "team_changed" else "team"
+            reply = {"list": [row], "total": 1}
+        else:
+            assert request.url.path == "/api/v1/browser/all-browser-status"
+            assert payload == {"containerCodes": ["23"]}
+            row = {"containerCode": "23", "status": 0 if case == "open" else 3}
+            if case in {"open", "closed_with_pid"}:
+                row["pid"] = process.pid
+            if case == "status_team_changed":
+                row["groupCode"] = "different"
+            count = {"missing": 0, "duplicate": 2}.get(case, 1)
+            reply = {"containers": [row] * count}
+        return httpx.Response(200, json={"code": 0, "data": reply})
+
+    hub = hubstudio.Environments(data)
+    hub.api._transport = httpx.MockTransport(hub_response)
+    monkeypatch.setattr(hubstudio, "Environments", lambda _: hub)
+    release = str(uuid4())
+
+    def release_response(request):
+        if request.url.path.endswith("/check"):
+            return httpx.Response(200, json={"release_id": release, "metadata": json.loads(raw)})
+        return httpx.Response(200, content=package.read_bytes())
+
+    monkeypatch.setattr(
+        updater,
+        "_http",
+        lambda url, _: httpx.Client(base_url=url, transport=httpx.MockTransport(release_response)),
+    )
+    monkeypatch.setattr(updater, "_install_root", lambda: root)
+    launches = []
+    monkeypatch.setattr(updater, "spawn", launches.append)
+    url = "https://service.example.test"
+    args = (data, url, url, str(uuid4()), "ephemeral", lambda _: None)
+    if case == "running_workflow":
+        with FileLock(data / "workflow.lock", timeout=0):
+            result = updater.check(*args)
+    else:
+        result = updater.check(*args)
+    switch_marker = data / "updates/switch.json"
+    if case in {"legacy_closed", "reused_pid", "checked_closed"}:
+        assert result == "EXIT" and not storage.holds(data)
+        assert launches == [[str(root / "Updater.exe"), "--apply"]]
+        assert state.read_json(switch_marker)["phase"] == "READY"
+    else:
+        assert result == "WAIT" and not launches and not switch_marker.exists()
+        assert storage.holds(data) == {"23": replacement if case == "changed_hold" else hold}
+    if case in {"running_workflow", "active_process", "inaccessible_process", "opening", "unknown_pid"}:
+        assert not hub_requests
+    else:
+        assert hub_requests[0] == "/api/v1/env/list"
+    assert (data / "updates/staged.zip").read_bytes() == package.read_bytes()
 
 
 def test_deferred_reports_survive_disconnect(tmp_path, monkeypatch):
