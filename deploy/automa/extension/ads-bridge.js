@@ -207,67 +207,6 @@
     };
   }
 
-  // Local dev override: route the SSN identity drawer through the same payments
-  // iframe content script used for signup payment fields. Only a frame whose
-  // document is a direct child of this Ads tab and whose origin/path match is used.
-  function addressModalFrame(frame) {
-    try {
-      const url = new URL(frame.url);
-      return url.origin === 'https://payments.google.com' && !url.username && !url.password
-        && /^\/gp\/w\/(?:u\/\d+\/)?modaliframe\/?$/.test(url.pathname);
-    } catch {
-      return false;
-    }
-  }
-
-  async function identityModalStep(doc, command) {
-    const frames = doc.frames.filter(f => f.parentFrameId === 0
-      && f.parentDocumentId === doc.documentId && f.documentId && addressModalFrame(f));
-    if (!frames.length) return null;
-    const request = command.request;
-    for (const frame of frames) {
-      if (request.action !== 'read' && command.paymentDocument !== frame.documentId) continue;
-      const state = await chrome.tabs.sendMessage(tabId, {
-        ...request, type: 'auto-magic:ads-signup-frame', params: request.params || {},
-      }, { documentId: frame.documentId }).catch(() => null);
-      if (!state || state.error === 'unsupported-frame') continue;
-      const { email, cid } = request.params || {};
-      const probe = await chrome.tabs.sendMessage(tabId, {
-        type: 'auto-magic:ads-signup', action: 'read', mode: 'check',
-        params: { email, cid }, manualFrameProbe: true,
-      }, { documentId: doc.documentId }).catch(() => null);
-      return { ...state, identity: probe?.identity, account: 'existing', documentId: doc.documentId,
-        onPolicy: /^\/aw\/policy\/account\/?$/.test(doc.url.pathname), paymentDocument: frame.documentId };
-    }
-    return null;
-  }
-
-  async function identityFrameStep(doc, command) {
-    const frames = doc.frames.filter(identityFrame);
-    if (frames.length !== 1 || frames[0].parentFrameId !== 0
-        || frames[0].parentDocumentId !== doc.documentId || !frames[0].documentId) {
-      return { stage: 'verification', error: 'verification-ambiguous' };
-    }
-    const frameDocument = frames[0].documentId;
-    const request = command.request;
-    if (request.action !== 'read' && command.paymentDocument !== frameDocument) {
-      return command.paymentDocument ? { error: 'page-changed' } : null;
-    }
-    const { email, cid } = request.params || {};
-    const probe = await chrome.tabs.sendMessage(tabId, {
-      type: 'auto-magic:ads-signup', action: 'read', mode: 'check',
-      params: { email, cid }, manualFrameProbe: true,
-    }, { documentId: doc.documentId }).catch(() => null);
-    if (!probe || !probe.identity) return { stage: 'loading', reason: 'parent-not-ready' };
-    const state = await chrome.tabs.sendMessage(tabId, {
-      ...request, type: 'auto-magic:ads-signup-frame', params: request.params || {},
-    }, { documentId: frameDocument }).catch(() => null);
-    if (!state) return { error: 'page-unavailable' };
-    if (state.error === 'unsupported-frame') return null;
-    return { ...state, identity: probe.identity, account: 'existing', documentId: doc.documentId,
-      onPolicy: /^\/aw\/policy\/account\/?$/.test(doc.url.pathname), paymentDocument: frameDocument };
-  }
-
   async function framedStep(doc, command) {
     const request = command.request;
     const { email, cid } = request.params;
@@ -522,13 +461,6 @@
     if (url.origin === ads && /^\/aw\/(?:signup(?:\/.*)?|policy\/account\/?)$/.test(url.pathname)) {
       const boundary = await verificationBoundary(doc, command);
       if (boundary) {
-        if (command.op === 'page' && command.request
-            && ['read', 'advance'].includes(command.request.action)) {
-          const modal = await identityModalStep(doc, command);
-          if (modal) return modal;
-          const step = await identityFrameStep(doc, command);
-          if (step) return step;
-        }
         if (command.op === 'page' && command.request.action === 'read') return boundary;
         return { error: boundary.error || 'verification-manual' };
       }

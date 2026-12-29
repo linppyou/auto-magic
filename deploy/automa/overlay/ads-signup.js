@@ -118,9 +118,12 @@ export function signupInterruption(root) {
     // Ads keeps a pre-rendered blocker warning in the page whose wrapper is hidden
     // with opacity:0 when no blocker is active. innerText still includes it, so
     // only report a blocker when the warning itself is actually visible.
-    const warning = Array.from(document.querySelectorAll('.ad-blocker-detected-inner-warning, #ad-blocker-msg'))
-      .find(el => verificationVisible(el) && (root === document.body || root.contains(el)));
-    if (warning) return 'signup-blocker';
+    const warnings = Array.from(document.querySelectorAll('.ad-blocker-detected-inner-warning, #ad-blocker-msg'))
+      .filter(el => root === document.body || root.contains(el));
+    // Real Ads pages always carry the warning element, so hidden copies are ignored.
+    // Older/minimal pages may only show the blocker text without that element.
+    const warning = warnings.find(el => verificationVisible(el));
+    if (warning || !warnings.length) return 'signup-blocker';
   }
   if (/we couldn't complete this action/i.test(text)
       || all(root, '[role="alert"]').some(el => /something went wrong|unable to save|please try again|couldn't (?:save|submit)|请稍后重试|无法提交|无法保存/i.test(title(el)))) {
@@ -164,9 +167,8 @@ export function verificationTask(root) {
   const names = controls.flatMap(el => [controlName(el), title(el)]);
   const row = target.closest('tr,li,[role="row"],[role="listitem"]');
   if (names.some(name => PERSONAL_TASK.test(name)) || PERSONAL_TASK.test(title(row))) {
-    // Local dev override: the SSN task is opened in-browser and filled by the
-    // verified identity frame handler. Other personal tasks remain manual.
-    if (names.some(name => /SSN|social security|社会保障/i.test(name))) return { target };
+    // Personal identity, SSN, ID and verification tasks are always handed to
+    // the account owner; the executor never requests or submits personal data.
     return { manualVerification: true };
   }
   if (!names.some(name => ORDINARY_TASK.test(name))) return { error: 'verification-unknown' };

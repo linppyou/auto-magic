@@ -4,6 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('../deploy/automa/extension/ads-api-setup.js', import.meta.url), 'utf8');
+const contextSource = readFileSync(new URL('../deploy/automa/extension/ads-context.js', import.meta.url), 'utf8');
 const fixtures = JSON.parse(readFileSync(new URL('fixtures/ads-setup.json', import.meta.url)));
 const { account } = fixtures;
 const sender = { id: 'test', url: 'chrome-extension://test/auto-magic.html' };
@@ -18,6 +19,7 @@ function page(setup, options = {}) {
   };
   const element = (text, attrs = {}) => ({
     innerText: text, textContent: text, isConnected: true,
+    classList: { contains: () => false },
     matches(selector) {
       return (this.disabled && selector.includes(':disabled')) || (this.readOnly && selector.includes('[readonly]'))
         || (this.tagName && selector.split(',').includes(this.tagName.toLowerCase()))
@@ -26,6 +28,7 @@ function page(setup, options = {}) {
     closest(selector) { return this.hidden && selector.includes('[hidden]') ? this : null; },
     getAttribute(key) { return key === 'aria-label' ? this.label : null; },
     getClientRects() { return this.hidden ? [] : [{}]; },
+    getBoundingClientRect() { return this.hidden ? { width: 0, height: 0 } : { width: 120, height: 24 }; },
     click() { clicks.push(this.innerText); },
     ...attrs,
   });
@@ -47,12 +50,21 @@ function page(setup, options = {}) {
   });
   const buttons = (options.buttons ?? ['Create']).map(text => button(text));
   const labels = setup
-    ? (options.avatars ?? [account.email]).map(address => element('', { label: 'Google Account: Demo (' + address + ')' }))
+    ? (options.avatars ?? [account.email]).map(address => element('', { tagName: 'BUTTON', label: 'Google Account: Demo (' + address + ')' }))
     : (options.add ?? ['Add user']).map(label => button('', label));
+  const tableHeaderRow = { cells: ['Email', 'Access level', 'Name'].map(text => element(text)) };
+  const rowsTable = { tHead: { rows: [tableHeaderRow] } };
+  const tableRows = (options.rows ?? [account.email + '\tAdmin']).map(text => {
+    const cells = text.split('\t').map(cell => element(cell));
+    const row = element(text, { cells });
+    const closest = row.closest;
+    row.closest = selector => selector === 'table' ? rowsTable : closest.call(row, selector);
+    return row;
+  });
   const nodes = {
-    'account-ids .account-info[title]': Array(options.headers ?? 1).fill(element('', { title: '123-456-7890 Ads' })),
+    'account-ids .account-info[title]': Array(options.headers ?? 1).fill(element('123-456-7890', { title: '123-456-7890 Ads' })),
     'account-ids .email': [element(options.login ?? account.email)],
-    'tr,[role=row]': (options.rows ?? [account.email + '\tAdmin']).map(row => element(row)),
+    'tr,[role=row]': tableRows,
     '[aria-label]': labels,
     'input[id$="name-input"]': Array(options.names ?? 1).fill(name),
     'input[id$="locked-org-picker"]': [new Field(options.parent ?? 'No organization')],
@@ -83,7 +95,7 @@ function page(setup, options = {}) {
   };
   browser.window = browser;
   browser.top = options.frame ? {} : browser;
-  vm.runInNewContext(source, browser, { timeout: 1000 });
+  vm.runInNewContext(contextSource + '\n' + source, browser, { timeout: 1000 });
   const send = (action, overrides = {}, from = sender) => {
     const request = {
       type: 'auto-magic:api-setup', ...account, action,
@@ -97,8 +109,74 @@ function page(setup, options = {}) {
     });
     return state;
   };
-  return { send, clicks, events, name, document, buttons };
+  return { send, clicks, events, name, document, buttons, nodes };
 }
+
+test('Collapsed drawers and transparent pre-rendered dialogs do not block API reads', () => {
+  const { send, nodes } = page(false, { dialog: true });
+  const [dialog] = nodes['mat-dialog-container,dialog[open],[role=dialog],[aria-modal=true]'];
+  dialog.classList = { contains: name => name === 'mat-drawer-collapsed' };
+  assert.equal(send('read'), 'admin');
+  dialog.classList = { contains: () => false };
+  dialog.opacity = '0';
+  assert.equal(send('read'), 'admin');
+  dialog.opacity = '1';
+  assert.equal(send('read'), 'manual');
+});
+
+test('Signed-in account inside an open shadow root is read without weakening matching', () => {
+  const { send, nodes, document } = page(true, {});
+  const labels = nodes['[aria-label]'];
+  const host = {
+    shadowRoot: {
+      querySelectorAll(selector) { return selector === '[aria-label]' ? labels : (nodes[selector] ?? []); },
+    },
+  };
+  document.querySelectorAll = selector => selector === '*' ? [host] : [];
+  assert.equal(send('read'), 'ready');
+  // Removing the matching shadow account still yields loading, never a false match.
+  labels.length = 0;
+  assert.equal(send('read'), 'loading');
+});
+
+test('Role text in another column of the same row does not confer admin permission', () => {
+  const { send } = page(false, { rows: [account.email + '\tRead only\tAdmin'] });
+  assert.equal(send('read'), 'permissions');
+});
+
+test('Non-interactive labelled text cannot prove the signed-in Cloud account', () => {
+  const { send, nodes } = page(true, {});
+  nodes['[aria-label]'][0].tagName = 'SPAN';
+  assert.equal(send('read'), 'loading');
+});
+
+const context = vm.runInNewContext(contextSource + '; globalThis.AutoMagicContext', {});
+
+test('Shared context maps grouped headers to the real logical permission column', () => {
+  const cell = (text, extra = {}) => ({ innerText: text, textContent: text, ...extra });
+  const table = { tHead: { rows: [{ cells: [cell('User', { colSpan: 2 }), cell('Access level')] }] } };
+  const row = {
+    cells: [cell('member@example.test'), cell('Admin'), cell('Read only')],
+    closest: selector => selector === 'table' ? table : null,
+  };
+  assert.equal(context.resolveAccessRole(row), 'Read only');
+  assert.equal(context.isAdminRole(context.resolveAccessRole(row)), false);
+});
+
+test('Shared context fails closed for ARIA grid without access column and parses context labels', () => {
+  const cell = (text, role) => ({
+    innerText: text, textContent: text,
+    getAttribute: key => key === 'role' ? role : null,
+  });
+  const header = { cells: [cell('Email', 'columnheader'), cell('Name', 'columnheader')] };
+  const row = { cells: [cell('member@example.test', 'gridcell'), cell('Admin', 'gridcell')] };
+  const grid = { querySelectorAll: selector => selector === '[role="row"]' ? [header, row] : [] };
+  row.closest = selector => selector === '[role="grid"],[role="treegrid"],[role="table"]' ? grid : null;
+  assert.equal(context.resolveAccessRole(row), null);
+  assert.equal(context.projectIds('Current project ID: other-local')[0], 'other-local');
+  assert.equal(context.parseAccountLabel('Google Account: other@example.test'), 'other@example.test');
+  assert.equal(context.parseAccountLabel('Google Account: a@example.test b@example.test'), null);
+});
 
 for (const example of fixtures.adminCases) {
   test('API administrator / ' + example.name, () => {

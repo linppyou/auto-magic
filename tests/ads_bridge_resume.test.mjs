@@ -83,3 +83,52 @@ test('Default start still permits a fresh overview if the old tab closed', async
   assert.equal((await send({ op: 'start', mode: 'check', tab: 12 })).tab, 91);
   assert.deepEqual(calls, [['inspect', 12], ['create', 'https://ads.google.com/aw/overview?hl=en']]);
 });
+
+test('Project Dashboard landing is accepted only for its own project before opening library', async () => {
+  const calls = [];
+  const target = { email: 'member@example.test', cid: '1234567890', project: 'gmc-ads-abcdef012345' };
+  const framesBy = {
+    12: [{ frameId: 0, documentId: 'usersdoc', url: 'https://ads.google.com/aw/accountaccess/users?hl=en' }],
+    13: [{ frameId: 0, documentId: 'dashdoc',
+      url: 'https://console.cloud.google.com/home/dashboard?authuser=0&hl=en&project=' + target.project + '&supportedpurview=project,folder' }],
+  };
+  const context = {
+    URL,
+    chrome: {
+      storage: { session: { async set() {} } },
+      runtime: { getURL: path => path, onConnect: { addListener() {} } },
+      webNavigation: { async getAllFrames({ tabId }) { return framesBy[tabId] || []; } },
+      tabs: {
+        async update(id, options) { calls.push(['update', id, options.url]); return { id }; },
+        async create() { throw new Error('must not create a replacement tab'); },
+        async sendMessage(tabId, request, options) {
+          calls.push(['sendMessage', tabId, request.type, options.documentId]);
+          if (request.type === 'auto-magic:api-setup') return { state: 'admin' };
+          return { state: 'loading' };
+        },
+      },
+    },
+  };
+  runInNewContext(source, context);
+  const users = await context.autoMagicAds({ op: 'api', action: 'users', target, tab: 12 });
+  assert.equal(users.state, 'admin');
+  assert.equal(users.adminId, 'usersdoc');
+  assert.equal(users.tab, 12);
+  const opened = await context.autoMagicAds({
+    op: 'api', action: 'open', screen: 'library', target, tab: 12, cloudTab: 13, adminId: 'usersdoc',
+  });
+  assert.equal(opened.state, 'opened');
+  assert.equal(opened.cloudTab, 13);
+  const updates = calls.filter(call => call[0] === 'update');
+  assert.equal(updates.length, 1);
+  const destination = new URL(updates[0][2]);
+  assert.equal(destination.pathname, '/apis/library/googleads.googleapis.com');
+  assert.equal(destination.searchParams.get('project'), target.project);
+  // Any other project's Dashboard is a cross-project mismatch and must not navigate.
+  framesBy[13][0].url = framesBy[13][0].url.replace(target.project, 'gmc-ads-other000000');
+  const rejected = await context.autoMagicAds({
+    op: 'api', action: 'open', screen: 'library', target, tab: 12, cloudTab: 13, adminId: 'usersdoc',
+  });
+  assert.equal(rejected.state, 'mismatch');
+  assert.equal(calls.filter(call => call[0] === 'update').length, 1);
+});

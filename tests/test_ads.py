@@ -210,21 +210,39 @@ def test_no_action_without_exact_authorization(device, page, actions):
 
 
 def test_payment_intent_survives_disconnect_and_cannot_be_replayed(device):
+    # Historical semantics: the payment was already dispatched in an older
+    # version and its receipt was lost. The current executor must never
+    # dispatch a new payment; only a readback receipt may clear the guard.
     record = ads._new(device.root, device.profile, request(actions=["pay"]))
-    pay = {"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.50", "currency": "USD"}
-    browser = Browser([pay], interrupted=True)
-    with pytest.raises(Unconfirmed):
-        flow(device, record, browser).run()
-    assert len(browser.actions) == 1
+    record.state.update(tab=3, pending="pay", used=["pay"])
+    record.save("historical payment pending", "unknown")
     restored = ads._load(device.root, device.profile, record.task.task_id)
-    assert restored.state["pending"] == "pay"
+    pay = {"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.50", "currency": "USD"}
     browser = Browser([pay] * 100)
     with pytest.raises(Unconfirmed):
         flow(device, restored, browser).run()
     assert not browser.actions
+    assert restored.state["pending"] == "pay" and "pay" in restored.state["used"]
     browser = Browser([{"stage": "receipt"}, {"stage": "verified", "verification": "verified"}])
     assert flow(device, restored, browser).run()[0] == "verified"
-    assert not any(action.get("permit") for action in browser.actions)
+    assert not any(action.get("permit") == "pay" for action in browser.actions)
+    assert restored.state.get("pending") is None and "pay" in restored.state["used"]
+
+
+def test_legacy_pay_grant_never_dispatches_new_payment(device):
+    record = ads._new(device.root, device.profile, request(actions=["pay"]))
+    pay = {"stage": "pay", "required": "pay", "actionId": "pay", "amount": "2.50", "currency": "USD"}
+    browser = Browser([pay, {"stage": "manual"}] * 200)
+    with pytest.raises(Pause, match="付款必须由本人"):
+        flow(device, record, browser).run()
+    assert not browser.actions
+    assert record.state.get("manual_payment") is True and not record.state.get("pending")
+    record.save("payment requires owner", "paused")
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    browser = Browser([pay] * 10)
+    with pytest.raises(Pause, match="付款必须由本人"):
+        flow(device, restored, browser).run()
+    assert not browser.actions and restored.state.get("manual_payment") is True
 
 
 def test_five_minute_deadline_reduces_data_and_allows_only_later_status_read(device):
@@ -762,3 +780,115 @@ def test_broken_browser_isolated_without_replaying_or_leaking_page_data(device, 
     assert [row["status"] for row in results] == ["unknown", "verified", "verified"]
     assert "sensitive page contents" not in caplog.text + json.dumps(results)
     assert len(device.keys) == 1
+
+
+def test_ads_terms_always_require_person_and_continue_after_confirmation(device):
+    record = ads._new(device.root, device.profile, request(actions=["terms"]))
+    browser = Browser([{"stage": "terms", "required": "terms", "actionId": "terms"}])
+    with pytest.raises(Pause, match="条款"):
+        flow(device, record, browser).run()
+    assert not browser.actions
+    # The owner confirms the terms in the browser. The same task resumes and
+    # continues without ever dispatching a terms checkbox click.
+    browser = Browser([{"stage": "created"}, {"stage": "verified", "verification": "verified"}])
+    status, _ = flow(device, record, browser).run()
+    assert status == "verified"
+    assert not any(action.get("actionId") == "terms" for action in browser.actions)
+
+
+def test_nonprogressing_accepted_click_is_bounded_by_observed_page(device):
+    record = ads._new(device.root, device.profile, request())
+    browser = Browser([{"stage": "business", "documentId": "doc"}] * 250)
+    with pytest.raises((Pause, Unconfirmed)):
+        flow(device, record, browser).run()
+    assert len(browser.actions) <= 50
+
+
+def test_pending_receipt_deadline_ignores_document_refresh(device):
+    record = ads._new(device.root, device.profile, request())
+    record.state.update(tab=3, pending="payment.card", used=["payment.card"])
+    record.save("Mock lost reply", "unknown")
+    browser = Browser([{"stage": "payment", "documentId": str(i)} for i in range(180)])
+    with pytest.raises((Pause, Unconfirmed)):
+        flow(device, record, browser).run()
+    assert not browser.actions
+    assert record.state["pending"] == "payment.card"
+
+
+def test_terms_resume_requires_original_tab(device):
+    original = Browser([{"stage": "terms", "manualTerms": True}])
+    record = ads._new(device.root, device.profile, request(actions=["terms"]))
+    with pytest.raises(Pause, match="条款"):
+        flow(device, record, original).run()
+    assert record.state["tab"] == 3 and record.state.get("manual_terms") is True
+    assert not original.actions
+    record.save("Simulated manual handoff", "paused")
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+
+    class ReplacedTab(Browser):
+        def send(self, op, **data):
+            if op == "start":
+                self.opens.append(data)
+                return {"ok": True, "tab": 4}
+            return super().send(op, **data)
+
+    other = ReplacedTab([{"stage": "verified", "verification": "verified"}])
+    with pytest.raises((Pause, Unconfirmed)):
+        flow(device, restored, other).run()
+    assert restored.state["tab"] == 3 and not other.actions
+
+
+@pytest.mark.parametrize("back_to", ["business", "accounts"])
+def test_terms_back_navigation_keeps_human_gate(device, back_to):
+    record = ads._new(device.root, device.profile, request(actions=["terms"]))
+    original = Browser([{"stage": "terms", "manualTerms": True, "onPolicy": False}])
+    with pytest.raises(Pause, match="条款"):
+        flow(device, record, original).run()
+    record.save("waiting for confirmation", "paused")
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    second = Browser([{"stage": back_to, "onPolicy": False}] * 100)
+    with pytest.raises((Pause, Unconfirmed)):
+        flow(device, restored, second).run()
+    assert not second.actions and restored.state.get("manual_terms")
+
+
+def test_workspace_notifications_do_not_extend_wait(device):
+    record = ads._new(device.root, device.profile, request())
+    pages = [
+        {"stage": "workspace", "onPolicy": False, "progressKey": "11aabbcc"},
+        {"stage": "workspace", "onPolicy": False, "progressKey": "22aabbcc"},
+    ] * 130
+    browser = Browser(pages)
+    run = flow(device, record, browser)
+    start = run.clock()
+    with pytest.raises((Pause, Unconfirmed)):
+        run.run()
+    assert not browser.actions
+    assert run.clock() - start <= 47
+
+
+def test_two_state_progress_cycle_is_bounded(device):
+    record = ads._new(device.root, device.profile, request(website_url="example.test"))
+    pages = [
+        {"stage": "business", "onPolicy": False, "progressKey": ("11aabbcc" if i % 2 else "22aabbcc")}
+        for i in range(260)
+    ]
+    browser = Browser(pages)
+    with pytest.raises((Pause, Unconfirmed)):
+        flow(device, record, browser).run()
+    assert len(browser.actions) <= 50
+
+
+def test_pending_receipt_deadline_covers_loading(device):
+    from client.ads_flow import RECEIPT_WAIT_SECONDS
+    record = ads._new(device.root, device.profile, request())
+    record.state.update(tab=3, pending="payment.card", used=["payment.card"])
+    record.save("Mock lost reply", "unknown")
+    pages = [{"stage": "payment"}] * 60 + [{"stage": "billing"}] + [{"stage": "loading"}] * 200
+    browser = Browser(pages)
+    run = flow(device, record, browser)
+    start = run.clock()
+    with pytest.raises((Pause, Unconfirmed)):
+        run.run()
+    assert not browser.actions and record.state.get("pending") == "payment.card"
+    assert run.clock() - start <= RECEIPT_WAIT_SECONDS + 1

@@ -12,7 +12,7 @@ from test_ads import TARGET, request
 from test_ads import device as device
 
 from client.ads_browser import Bridge
-from client.ads_flow import Flow
+from client.ads_flow import Flow, Pause
 from client.ads_state import Checkpoint
 from client.workflows import bundle
 from contracts.ads_catalog import normalize_graph
@@ -170,15 +170,29 @@ def test_complete_mock_signup_chromium(chromium, device):
             manual.append("simulated human handoff")
             page.evaluate("render('verified')")
 
-    flow = Flow(
-        checkpoint,
-        bridge,
-        lambda step, msg: seen.add(step),
-        lambda: False,
-        clock=lambda: now[0],
-        sleep=tick,
-    )
-    status, _ = flow.run()
+    def run():
+        return Flow(
+            checkpoint,
+            bridge,
+            lambda step, msg: seen.add(step),
+            lambda: False,
+            clock=lambda: now[0],
+            sleep=tick,
+        ).run()
+
+    # Ads terms are a human boundary even though this historical task carries
+    # the pre-granted `terms` action: pause, leave the checkbox untouched.
+    with pytest.raises(Pause, match="条款"):
+        run()
+    assert not checkpoint.state.get("pending")
+    assert checkpoint.state["used"] == ["settings", "billing.profile", "payment.card"]
+    assert page.evaluate("document.querySelector('input[type=checkbox]').checked") is False
+    assert all(key != "billing" for key, _ in page.evaluate("steps"))
+    # The owner ticks the terms checkbox in the browser; the same task resumes
+    # and continues without any automated terms action.
+    page.evaluate("document.querySelector('input[type=checkbox]').click()")
+    assert page.evaluate("document.querySelector('input[type=checkbox]').checked") is True
+    status, _ = run()
     assert status == "verified"
     assert seen == {
         "ads_target",
@@ -194,10 +208,10 @@ def test_complete_mock_signup_chromium(chromium, device):
         "settings",
         "billing.profile",
         "payment.card",
-        "terms",
         "billing.submit",
         "identity.eu",
     ]
+    assert "terms" not in checkpoint.state["used"]
     assert not checkpoint.state.get("pending")
 
 

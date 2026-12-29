@@ -200,6 +200,7 @@ def _launch(
     marker = record.state.get("marker")
     pending = bool(
         record.state.get("pending") or record.state.get("awaiting_person")
+        or record.state.get("manual_terms") or record.state.get("manual_payment")
         or (record.task.mode == "api" and (record.state.get("tab") or record.state.get("api_continuation")
                                         or record.state.get("api_job", {}).get("waiting")))
     )
@@ -400,20 +401,34 @@ def run_batch(
                         results[index] = public_result(root, profile.device_id, tasks[index].task_id)
                     else:
                         untouched = attempt.last.step == "queue"
-                        results[index] = attempt.finish(
-                            "paused" if untouched else "unknown",
-                            "未能启动，请从原任务继续。" if untouched else "环境异常，请核对原任务。",
-                            "INTERNAL",
-                        )
+                        try:
+                            results[index] = attempt.finish(
+                                "paused" if untouched else "unknown",
+                                "未能启动，请从原任务继续。" if untouched else "环境异常，请核对原任务。",
+                                "INTERNAL",
+                            )
+                        except ClientError:
+                            # A recovery flow already owns this row; never
+                            # overwrite its newer pending/marker/tab state.
+                            results[index] = public_result(root, profile.device_id, tasks[index].task_id)
                 progress(f"{tasks[index].task_id} · {results[index]['message']}")
     interrupted = stop() or storage.profile(root) != profile
     for index in queue:
         reason = ("批次已暂停，尚未启动。" if interrupted else
                   REASONS[blocked] + "，尚未启动。" if blocked else
                   "环境被占用或并发名额已满，尚未启动。请核对 HubStudio 并刷新。")
-        results[index] = attempts[index].finish(
-            "paused", reason + "请从原记录继续。", "INTERRUPTED" if interrupted else "RESOURCE_TIMEOUT",
-        )
+        try:
+            results[index] = attempts[index].finish(
+                "paused", reason + "请从原记录继续。", "INTERRUPTED" if interrupted else "RESOURCE_TIMEOUT",
+            )
+        except ClientError:
+            # Another consumer resumed this row after admission. Keep its new
+            # pending/marker/tab checkpoint and return the current durable row.
+            logger.warning("ads_batch_row_superseded", extra={
+                "run_id": attempts[index].last.run_id,
+                "task_id": tasks[index].task_id,
+            })
+            results[index] = public_result(root, profile.device_id, tasks[index].task_id)
     return [results[index] for index in range(len(tasks))]
 
 

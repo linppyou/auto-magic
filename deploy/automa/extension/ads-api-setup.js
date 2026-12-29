@@ -24,16 +24,18 @@
   const enabled = el => !el.matches(':disabled,[aria-disabled=true],[readonly]')
     && !el.closest('[aria-disabled=true],[disabled]') && getComputedStyle(el).pointerEvents !== 'none'
     && getComputedStyle(el).opacity !== '0';
-  const clean = value => String(value || '').trim().toLowerCase();
-  const canonical = value => clean(value).replace(/^([^@]+)@(?:gmail|googlemail)\.com$/, (_, name) =>
-    name.replaceAll('.', '') + '@gmail.com');
+  const context = globalThis.AutoMagicContext;
+  const clean = value => context.clean(value).toLowerCase();
+  const canonical = context.canonicalEmail;
   function admin({ email, cid }) {
     if (!/^\d{10}$/.test(cid) || !email) return 'mismatch';
     const ids = document.querySelectorAll('account-ids .account-info[title]');
     const logins = document.querySelectorAll('account-ids .email');
     if (ids.length !== 1 || logins.length !== 1) return 'unknown';
-    const actual = ids[0].title.trim().match(/^(\d{3}-\d{3}-\d{4})(?:\s|$)/)?.[1]?.replaceAll('-', '');
-    if (actual !== cid || canonical(logins[0].textContent) !== canonical(email)) return 'mismatch';
+    // Cross-check visible CID, structured attributes (title/data/aria-label)
+    // and the task target; one source alone or any conflict fails closed.
+    const actual = context.accountCid(ids[0]);
+    if (actual === null || actual !== cid || canonical(logins[0].textContent) !== canonical(email)) return 'mismatch';
     const rows = visible('tr,[role=row]');
     const addresses = row => (row.innerText.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi) || []).map(canonical);
     if (rows.some(row => addresses(row).some(address => address.endsWith('.iam.gserviceaccount.com')))) {
@@ -42,11 +44,10 @@
     const account = rows.filter(row => addresses(row).includes(canonical(email)));
     if (!account.length) return 'loading';
     if (account.length !== 1 || addresses(account[0]).length !== 1) return 'unknown';
-    const roles = account[0].innerText.split(/[\t\n]+/).map(clean);
+    const role = context.resolveAccessRole(account[0]);
     const add = visible('[aria-label]').filter(el => el.matches('button,[role=button],material-button') && enabled(el)
       && /^(添加用户|新增使用者|add user|사용자 추가|ユーザーを追加)$/.test(clean(el.getAttribute('aria-label'))));
-    return add.length === 1 && roles.some(role => /^(管理员|管理員|admin|administrator|관리자|管理者)$/.test(role))
-      ? 'admin' : 'permissions';
+    return add.length === 1 && role !== null && context.isAdminRole(role) ? 'admin' : 'permissions';
   }
 
   let submitted = false;
@@ -54,8 +55,14 @@
     if (!/^gmc-ads-[0-9a-f]{12}$/.test(project) || !email || new URL(location.href).searchParams.has('project')) return 'mismatch';
     const accounts = new Set();
     for (const item of visible('[aria-label]')) {
-      const match = item.getAttribute('aria-label').trim().match(/^(?:Google\s*)?(?:[账帐]号|account)\s*[:：][^@]*[（(]([^\s()（）@]+@[^\s()（）@]+)[）)]$/i);
-      if (match) accounts.add(canonical(match[1]));
+      // Share the same trusted-account semantics as the Cloud API observer:
+      // only an interactive account control proves the signed-in identity.
+      if (!item.matches('button,[role=button]')) continue;
+      const label = item.getAttribute('aria-label');
+      if (!context.isAccountLabel(label)) continue;
+      const parsed = context.parseAccountLabel(label);
+      if (!parsed) return 'mismatch';
+      accounts.add(parsed);
     }
     if (!accounts.size) return 'loading';
     if (accounts.size !== 1 || !accounts.has(canonical(email))) return 'mismatch';
@@ -83,40 +90,11 @@
     return 'clicked';
   }
 
-  // First visit to Cloud project creation shows the Google Cloud Platform
-  // Terms of Service welcome dialog (country + "I agree..." checkbox +
-  // "Agree and continue"). The task carries the project-creation authorization;
-  // tick the checkbox and continue once Angular enables the button.
-  let termsUntil = 0;
-  function acceptCloudTerms() {
-    if (location.origin !== 'https://console.cloud.google.com' || location.pathname !== '/projectcreate') return false;
-    const buttons = () => visible('button,[role=button]').filter(el => /^Agree and continue$/i.test(el.innerText.trim()));
-    if (!buttons().length) return false;
-    if (!/Google Cloud Platform Terms of Service|Google Cloud 平台服务条款/i.test(document.body.innerText)) return false;
-    const unchecked = visible('input[type=checkbox],[role=checkbox]')
-      .filter(el => el.checked !== true && el.getAttribute('aria-checked') !== 'true');
-    if (!unchecked.length) {
-      const ready = buttons().find(el => enabled(el));
-      if (ready) ready.click();
-      return true;
-    }
-    if (Date.now() < termsUntil) return true;
-    termsUntil = Date.now() + 5000;
-    unchecked[0].click();
-    for (const delay of [150, 350, 700, 1200]) setTimeout(() => {
-      const ready = buttons().find(el => enabled(el));
-      if (ready) { ready.click(); termsUntil = 0; }
-    }, delay);
-    return true;
-  }
-
   chrome.runtime.onMessage.addListener((cmd, sender, reply) => {
     if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('auto-magic.html')
         || cmd?.type !== 'auto-magic:api-setup') return false;
     let state = 'unknown';
     if (document.readyState !== 'complete') state = 'loading';
-    else if (location.origin === 'https://console.cloud.google.com' && location.pathname === '/projectcreate'
-        && ['read', 'prepare', 'create'].includes(cmd.action) && acceptCloudTerms()) state = 'loading';
     else if (visible('mat-dialog-container,dialog[open],[role=dialog],[aria-modal=true]')
         .some(el => !el.classList.contains('mat-drawer-collapsed'))) state = 'manual';
     else if (location.origin === 'https://ads.google.com' && location.pathname === '/aw/accountaccess/users'

@@ -103,6 +103,7 @@ class Checkpoint:
     key_ref: str = field(default="", repr=False)
     key: bytes = field(default=b"", repr=False)
     stage: str = "ads_target"
+    revision: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def _aad(self) -> bytes:
         return json.dumps(
@@ -147,6 +148,7 @@ class Checkpoint:
         """Insert the encrypted checkpoint next to its initial queue event."""
         if not self.key_ref or not self.key:
             raise ClientError("任务未完成加密准备。")
+        stamp = _stamp()
         try:
             db.execute(
                 """INSERT INTO ads_runs
@@ -162,12 +164,13 @@ class Checkpoint:
                     self.stage,
                     "queued",
                     "已加密暂存，等待运行。",
-                    _stamp(),
+                    stamp,
                     self.key_ref,
                     self._seal(),
                     json.dumps(self.snapshot),
                 ),
             )
+            self.revision = stamp
         except sqlite3.IntegrityError:
             raise ClientError("存在已登记的任务编号，请从原任务继续。") from None
 
@@ -201,7 +204,7 @@ class Checkpoint:
                 or graph_digest(graph) != row["digest"]
             ):
                 raise ValueError
-            return cls(
+            record = cls(
                 root,
                 row["owner"],
                 task,
@@ -214,6 +217,8 @@ class Checkpoint:
                 key,
                 row["stage"],
             )
+            record.revision = row["updated"]
+            return record
         except (ValueError, TypeError, KeyError, InvalidTag):
             raise ClientError("本机任务解密或完整性校验失败，请核对原账号和版本。") from None
 
@@ -223,26 +228,29 @@ class Checkpoint:
         retain = status in RESUMABLE
         stamp = _stamp()
         sealed = self._seal() if retain else None
+        expected_revision = self.revision
+        query = """UPDATE ads_runs SET stage=?,status=?,message=?,updated=?,snapshot=?,sealed=?,key_ref=?,mode=?
+                   WHERE owner=? AND task_id=? AND key_ref=?"""
+        params: list[Any] = [
+            self.stage,
+            status,
+            message,
+            stamp,
+            json.dumps(self.snapshot),
+            sealed,
+            self.key_ref if retain else None,
+            self.task.mode,
+            self.owner,
+            self.task.task_id,
+            self.key_ref,
+        ]
+        if expected_revision is not None:
+            query += " AND updated=?"
+            params.append(expected_revision)
         with storage.writing(self.root) as db:
-            result = db.execute(
-                """UPDATE ads_runs SET stage=?,status=?,message=?,updated=?,snapshot=?,sealed=?,key_ref=?,mode=?
-                   WHERE owner=? AND task_id=? AND key_ref=?""",
-                (
-                    self.stage,
-                    status,
-                    message,
-                    stamp,
-                    json.dumps(self.snapshot),
-                    sealed,
-                    self.key_ref if retain else None,
-                    self.task.mode,
-                    self.owner,
-                    self.task.task_id,
-                    self.key_ref,
-                ),
-            )
+            result = db.execute(query, params)
             if result.rowcount != 1:
-                raise ClientError("任务记录已变化，已停止执行。")
+                raise ClientError("任务记录已变化或已由其他流程接手，已停止执行，禁止覆盖最新断点。")
             if not retain:
                 db.execute("INSERT OR IGNORE INTO ads_cleanup VALUES(?,?)", (self.owner, self.key_ref))
             yield db, {
@@ -256,6 +264,7 @@ class Checkpoint:
                 "updated": stamp,
                 **self.snapshot,
             }
+        self.revision = stamp
         if not retain:
             self.key = b""
             retry_cleanup(self.root, self.owner)
@@ -265,13 +274,66 @@ class Checkpoint:
             return result
 
     def reserve_api_intent(self, action: str, message: str) -> None:
-        """Commit the same-project write guard and encrypted checkpoint together."""
+        """Commit the same-project write guard and encrypted checkpoint together.
+
+        Memory state is mutated first so the sealed checkpoint represents the
+        intended transaction. If the durable INSERT/seal fails, memory is
+        restored exactly to its pre-transaction model; a later outer finish
+        can then only persist the clean state, never a rolled-back ghost.
+        """
         job = self.state["api_job"]
+        had_used = "used" in job
+        before_used = list(job.get("used", []))
+        had_waiting = "waiting" in job
+        before_waiting = job.get("waiting")
+        job.setdefault("used", []).append(action)
+        job["waiting"] = action
         digest = sha256(f"api-v1/{job['project']}/{action}".encode()).hexdigest()
-        with self.saving(message, "running") as (db, _):
-            created = db.execute("INSERT OR IGNORE INTO ads_api_intents VALUES (?)", (digest,))
-            if not created.rowcount:
-                raise ClientError("本机已有该项目的同类操作记录，请核对原任务，禁止重复提交。")
+        try:
+            with self.saving(message, "running") as (db, _):
+                created = db.execute("INSERT OR IGNORE INTO ads_api_intents VALUES (?)", (digest,))
+                if not created.rowcount:
+                    raise ClientError("本机已有该项目的同类操作记录，请核对原任务，禁止重复提交。")
+        except BaseException:
+            if had_used:
+                job["used"] = before_used
+            else:
+                job.pop("used", None)
+            if had_waiting:
+                job["waiting"] = before_waiting
+            else:
+                job.pop("waiting", None)
+            raise
+
+    def release_api_intent(self, action: str, message: str) -> None:
+        """Undo one reserved intent only when it is proven never dispatched.
+
+        The in-memory removal and durable checkpoint/ledger DELETE are one
+        unit: if any part fails, both waiting/used memory and the ledger keep
+        the conservative lock together. Only a fully committed release clears
+        this exact action; other actions/ledger rows are never touched.
+        """
+        job = self.state["api_job"]
+        if job.get("waiting") != action:
+            raise ClientError("当前没有可撤销的未派发 API 意图。")
+        had_used = "used" in job
+        before_used = list(job.get("used", []))
+        before_waiting = job.get("waiting")
+        used = job.get("used", [])
+        if action in used:
+            used.remove(action)
+        job.pop("waiting", None)
+        digest = sha256(f"api-v1/{job['project']}/{action}".encode()).hexdigest()
+        try:
+            with self.saving(message, "running") as (db, _):
+                db.execute("DELETE FROM ads_api_intents WHERE fingerprint=?", (digest,))
+        except BaseException:
+            if had_used:
+                job["used"] = before_used
+            else:
+                job.pop("used", None)
+            job["waiting"] = before_waiting
+            raise
 
 
 def enqueue(records: list[Checkpoint]) -> None:

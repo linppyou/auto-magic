@@ -5,6 +5,7 @@ import vm from 'node:vm';
 
 const fixtures = JSON.parse(readFileSync(new URL('fixtures/ads-cloud.json', import.meta.url), 'utf8'));
 const script = readFileSync(new URL('../deploy/automa/extension/ads-cloud.js', import.meta.url), 'utf8');
+const contextSource = readFileSync(new URL('../deploy/automa/extension/ads-context.js', import.meta.url), 'utf8');
 const { account, project, routes } = fixtures;
 const type = 'auto-magic:ads-cloud';
 const origin = 'https://console.cloud.google.com';
@@ -17,11 +18,12 @@ function simulate(page) {
     id: sender.id, getURL: name => 'chrome-extension://test/' + name,
     onMessage: { addListener(listener) { listen = listener; } },
   };
-  const element = ({ text = '', label = '', tag = 'button', hidden, disabled, throws }) => ({
+  const element = ({ text = '', label = '', tag = 'button', hidden, disabled, throws, promo = false }) => ({
     innerText: text, isConnected: true,
     getClientRects: () => hidden ? [] : [{}],
     getRootNode: () => null,
-    matches: selector => selector === ':disabled' ? disabled : selector.split(',').includes(tag),
+    matches: selector => selector === ':disabled' ? disabled
+      : (promo ? (selector.includes('[role=alertdialog]') || selector === '.ft-message-bar') : selector.split(',').includes(tag)),
     closest: selector => disabled && selector.includes('disabled') ? {} : null,
     getAttribute: key => key === 'aria-label' ? label : null,
     click() {
@@ -33,6 +35,7 @@ function simulate(page) {
   const active = element({ label: 'Select a project: ' + project, text: project });
   const nodes = (page.buttons || []).map(b => element(typeof b === 'string' ? { text: b } : b));
   if (page.dialog) nodes.push(element({ tag: 'mat-dialog-container' }));
+  if (page.promo) nodes.push(element({ tag: 'div', promo: true, text: 'Start your Free Trial with $300 in credit.' }));
   const header = { querySelectorAll: () => [avatar, active] };
   const document = {
     readyState: 'complete',
@@ -43,7 +46,7 @@ function simulate(page) {
   const browser = { chrome: { runtime }, document, location, URL, getComputedStyle: () => ({ visibility: 'visible' }) };
   browser.window = browser;
   browser.top = browser;
-  vm.runInNewContext(script, browser, { timeout: 1000 });
+  vm.runInNewContext(contextSource + '\n' + script, browser, { timeout: 1000 });
   function send(action, overrides = {}, from = sender) {
     let result;
     listen({ type, email: account, project, action, ...overrides }, from, reply => {
@@ -71,6 +74,15 @@ for (const example of fixtures.examples) {
     assert.equal(clicks.length, example.click ? 1 : 0);
   });
 }
+
+test('Conflicting project controls cannot report approved state or dispatch writes', () => {
+  const page = fixtures.examples.find(e => e.state === 'approved' && e.body.includes('Explorer'));
+  const m = simulate(page);
+  assert.equal(m.send('read'), 'approved');
+  m.nodes.push(m.element({ tag: 'button', text: 'other-local', label: 'Current project: other-local' }));
+  assert.ok(['mismatch', 'unknown', 'loading'].includes(m.send('read')));
+  assert.equal(m.clicks.length, 0);
+});
 
 test('Cloud access requires the exact extension bridge, top-level HTTPS route and unique project query', () => {
   const { send, clicks, location, browser } = simulate(fixtures.examples[0]);

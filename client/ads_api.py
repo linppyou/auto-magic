@@ -13,7 +13,6 @@ from contracts.tasks import Step, TaskStatus
 from .ads_flow import Pause
 from .ads_inputs import API_ACTIONS
 from .ads_state import Checkpoint
-from .storage import ClientError
 from .workflows.transport import Unconfirmed
 
 PAGE_SECONDS = 45
@@ -101,8 +100,8 @@ class ApiFlow:
         self.record.save(message)
         self.progress("ads_api", message)
 
-    def _send(self, action: str, screen: str = "", document: str = "") -> dict[str, Any]:
-        self._check()
+    def _dispatch(self, action: str, screen: str = "", document: str = "") -> dict[str, Any]:
+        """Send exactly one request to the extension and classify its reply."""
         result = self.bridge.send(
             "api", action=action, target=self.target, tab=self.state.get("tab"),
             cloudTab=self.job.get("tab"), screen=screen, documentId=document, adminId=self.admin_id,
@@ -119,6 +118,10 @@ class ApiFlow:
         if state in ERRORS:
             raise Pause(ERRORS[state])
         return result
+
+    def _send(self, action: str, screen: str = "", document: str = "") -> dict[str, Any]:
+        self._check()
+        return self._dispatch(action, screen, document)
 
     def _bind(self, record: dict[str, Any], tab: int | None) -> None:
         if type(tab) is not int or tab <= 0 or record.get("tab", tab) != tab:
@@ -169,21 +172,30 @@ class ApiFlow:
 
     def _click(self, action: str, screen: str, document: str) -> None:
         grant = ACTIONS[action]
-        used = self.job.setdefault("used", [])
+        used = self.job.get("used", [])
         if grant not in self.grants or action in used or self.job.get("waiting") or self.job.get("review"):
             raise Unconfirmed("未授权或此前已有申请记录，已阻止重复提交。")
         self._check()
-        used.append(action)
-        self.job["waiting"] = action
         message = f"已记录「{API_ACTIONS[grant]}」意图，重连时只核对回执。"
+        # reserve_api_intent atomically changes the in-memory waiting/used
+        # model and the durable checkpoint+ledger. On INSERT/seal failure it
+        # restores the pre-registration model before propagating.
+        self.record.reserve_api_intent(action, message)
         try:
-            self.record.reserve_api_intent(action, message)
-        except ClientError:
-            used.pop()
-            self.job.pop("waiting")
+            self.progress("ads_api", message)
+            # This guard runs before the bridge send. Any stop/cancel or
+            # reporter/DB exception raised here proves the browser received
+            # zero write commands, so the durable intent recorded above can be
+            # safely released for the same task.
+            self._check()
+        except Exception:
+            self.record.release_api_intent(
+                action, f"「{API_ACTIONS[grant]}」尚未派发即已中止，已撤销本次意图，原任务可继续。",
+            )
             raise
-        self.progress("ads_api", message)
-        if self._send(action, screen, document)["state"] != "clicked":
+        # From this point on the request may have reached the browser: any
+        # timeout, error, disconnect or ambiguous reply keeps the full guard.
+        if self._dispatch(action, screen, document)["state"] != "clicked":
             raise Unconfirmed("操作返回结果不明确，保留原任务并禁止重提。")
         self._wait(2)
 

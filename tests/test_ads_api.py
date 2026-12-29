@@ -1,5 +1,6 @@
 """No external calls. Drive the persisted job through a fixture bridge and simulated clock."""
 import json
+import sqlite3
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -227,3 +228,76 @@ def test_same_project_ledger_has_no_raw_inputs(device: SimpleNamespace) -> None:
         assert len(rows) == 2 and all(len(row[0]) == 64 for row in rows)
         dump = "".join(db.iterdump())
         assert all(value not in dump for value in (PROJECT, FIXTURE["cid"], FIXTURE["email"]))
+
+
+def test_cancel_proven_before_dispatch_releases_intent_for_same_task(device: SimpleNamespace) -> None:
+    record = new(device, PROJECT, "apply_explorer")
+    browser = Browser(library="enabled")
+    now = [0.0]
+    cancelled = [False]
+
+    def notice(stage: str, message: str) -> None:
+        if record.state["api_job"].get("waiting") == "apply":
+            cancelled[0] = True
+
+    with pytest.raises(Pause):
+        ApiFlow(record, browser, notice, lambda: cancelled[0],
+                clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)).run()
+    assert not browser.actions
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    job = restored.state["api_job"]
+    assert job.get("waiting") is None and "apply" not in job.get("used", [])
+    with storage.writing(device.root) as db:
+        assert db.execute("SELECT COUNT(*) FROM ads_api_intents").fetchone()[0] == 0
+    # The same task (not a new task) may retry and completes with one click.
+    assert run(restored, browser) == "api_approved"
+    assert browser.actions == ["apply"]
+    with storage.writing(device.root) as db:
+        assert db.execute("SELECT COUNT(*) FROM ads_api_intents").fetchone()[0] == 1
+
+
+def test_reporter_error_before_dispatch_releases_intent(device: SimpleNamespace) -> None:
+    record = new(device, PROJECT, "apply_explorer")
+    browser = Browser(library="enabled")
+    now = [0.0]
+
+    def fail_report(stage: str, message: str) -> None:
+        if record.state["api_job"].get("waiting") == "apply":
+            raise RuntimeError("simulated progress journal failure")
+
+    with pytest.raises(RuntimeError):
+        ApiFlow(record, browser, fail_report, lambda: False,
+                clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)).run()
+    assert not browser.actions
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    job = restored.state["api_job"]
+    assert job.get("waiting") is None and "apply" not in job.get("used", [])
+    with storage.writing(device.root) as db:
+        assert db.execute("SELECT COUNT(*) FROM ads_api_intents").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("fail_at", ["INSERT", "DELETE"])
+def test_intent_transaction_failure_keeps_memory_and_ledger_consistent(device: SimpleNamespace, fail_at: str) -> None:
+    record = new(device, PROJECT, "apply_explorer")
+    record.state["api_job"] = {"project": PROJECT}
+    job = record.state["api_job"]
+    with storage.writing(device.root) as db:
+        db.execute(f"""CREATE TRIGGER qa_fail BEFORE {fail_at} ON ads_api_intents
+                       BEGIN SELECT RAISE(ABORT, 'simulated journal error'); END""")
+    try:
+        if fail_at == "INSERT":
+            with pytest.raises(sqlite3.IntegrityError):
+                record.reserve_api_intent("apply", "failed registration")
+            assert job.get("waiting") is None and "apply" not in job.get("used", [])
+            with storage.writing(device.root) as db:
+                assert db.execute("SELECT COUNT(*) FROM ads_api_intents").fetchone()[0] == 0
+        else:
+            record.reserve_api_intent("apply", "registered")
+            with pytest.raises(sqlite3.IntegrityError):
+                record.release_api_intent("apply", "failed release")
+            assert job.get("waiting") == "apply" and "apply" in job.get("used", [])
+            with storage.writing(device.root) as db:
+                assert db.execute("SELECT COUNT(*) FROM ads_api_intents").fetchone()[0] == 1
+    finally:
+        with storage.writing(device.root) as db:
+            db.execute("DROP TRIGGER IF EXISTS qa_fail")

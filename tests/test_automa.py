@@ -43,8 +43,8 @@ def test_preview_permissions_and_graph():
         api_setup,
         api_access,
     ) = config["content_scripts"]
-    assert api_setup["js"] == ["ads-api-setup.js"]
-    assert api_access["js"] == ["ads-cloud.js"]
+    assert api_setup["js"] == ["ads-context.js", "ads-api-setup.js"]
+    assert api_access["js"] == ["ads-context.js", "ads-cloud.js"]
     assert not api_setup["all_frames"] and not api_access["all_frames"]
     assert len(api_access["matches"]) == 3 and len(api_setup["matches"]) == 2
     assert all(url.startswith(("https://ads.google.com/aw/", "https://console.cloud.google.com/"))

@@ -7,7 +7,8 @@
   const metrics = '/apis/api/googleads.googleapis.com/metrics';
   const overview = '/google/ads-apis/overview';
   const spent = new Set();
-  const clean = value => (value || '').replace(/\s+/g, ' ').trim();
+  const context = globalThis.AutoMagicContext;
+  const clean = value => context.clean(value);
   const denial = 'Your application for explorer level access was not approved.';
 
   function visible(el) {
@@ -33,26 +34,37 @@
         if (el.matches('mat-dialog-container,[role=dialog],[role=alertdialog],dialog')
             && !el.matches('.ft-message-bar')) dialog = true;
         const label = clean(el.getAttribute('aria-label'));
-        if (/^(?:Google\s*)?(?:[账帐]号|account)\s*[:：]/i.test(label)) {
-          const addresses = label.match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi) || [];
-          if (addresses.length !== 1) return null;
-          users.add(addresses[0].toLowerCase());
+        const interactive = el.matches('button,[role=button]');
+        if (interactive && context.isAccountLabel(label)) {
+          const parsed = context.parseAccountLabel(label);
+          if (!parsed) return null;
+          users.add(parsed);
         }
         if (!el.matches('button,[role=button],a')) continue;
         const text = clean(el.innerText);
-        const picker = /(?:\b(?:current|selected|select a|switch) project\b|\bproject (?:selector|picker)\b|^project\s*[:：]|选择项目|当前项目|所选项目|^项目\s*[:：])/i.test(label);
-        if (picker || text === project || label === project) {
+        // Only an interactive control whose accessible name describes the
+        // current/selected project (or "currently working in ... / switch
+        // projects") proves the active project. A plain link whose text happens
+        // to equal the project ID, or a label that is only the project ID,
+        // cannot stand in for the vanished picker.
+        const picker = interactive && /(?:\b(?:current|selected|select a|switch) projects?\b|\bcurrently working in\b|\bproject (?:selector|picker)\b|^project\s*[:：]|选择项目|当前项目|所选项目|当前正在使用|正在使用|^项目\s*[:：])/i.test(label);
+        if (picker) {
           const ids = label.split(/[^a-zA-Z0-9._-]+/);
-          const declared = label.match(/(?:project|项目)\s*[:：]\s*([a-z][a-z0-9-]{4,28}[a-z0-9])$/i);
-          if ((declared && declared[1] !== project)
-              || (text !== project && !ids.includes(project))
-              || (picker && /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(text) && text !== project)) return null;
+          const labelProjects = context.projectIds(label);
+          const textProjects = context.projectIds(text);
+          const mentioned = [...labelProjects, ...textProjects];
+          const wanted = project.toLowerCase();
+          // Every explicit project identifier in the accessible label and the
+          // visible text must agree with the URL/task project.
+          if (mentioned.some(value => value !== wanted)) return null;
+          if (text !== project && !labelProjects.includes(wanted) && !ids.includes(project)) return null;
+          if (/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/i.test(text) && text.toLowerCase() !== wanted) return null;
           selected = true;
         }
         buttons.push({ el, text, label });
       }
     }
-    if (!selected || users.size !== 1 || !users.has(email.toLowerCase())) return null;
+    if (!selected || users.size !== 1 || !users.has(context.canonicalEmail(email))) return null;
     return { buttons, dialog };
   }
 

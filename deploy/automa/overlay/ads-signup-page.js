@@ -17,7 +17,44 @@ const IDENTITY_FRAME_PATH = /^\/gp\/w\/(?:u\/\d+\/)?identityverification\/?$/i;
 const TARGETS = /^\/(?:aw\/(?:signup(?:\/.*)?|policy\/account|campaigns|overview|accountoverview)|signup|nav\/selectaccount)?\/?$/;
 const SUBMIT = /^(?:Submit|Submit answer|提交|提交回答)$/i;
 const actionsUsed = new Set();
-const identityUploadBusy = { until: 0 };
+
+// Compact non-reversible fingerprint of the visible business state. It lets the
+// executor distinguish real field/step progress from a widget that replies
+// "changed" while the page and its values remain identical. Raw field values
+// are only hashed here and never returned.
+function progressDigest(value) {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function pageProgressKey(stage) {
+  try {
+    const root = activeRoot() || document.body;
+    if (!root) return '';
+    const parts = [String(stage || '')];
+    for (const el of Array.from(root.querySelectorAll('input,textarea,select,[role="combobox"],[role="checkbox"],[role="radio"]'))) {
+      if (!verificationVisible(el)) continue;
+      parts.push([
+        el.tagName, el.type || '', clean(controlName(el)), clean(el.getAttribute('aria-label')),
+        el.checked === true ? '1' : '0', clean(el.value ?? ''), el.getAttribute('aria-expanded') || '',
+        el.getAttribute('aria-invalid') || '', el.disabled ? '1' : '0', el.files ? String(el.files.length) : '',
+      ].join('~'));
+    }
+    for (const el of Array.from(root.querySelectorAll('button,a[href],[role="button"]'))) {
+      if (!verificationVisible(el)) continue;
+      parts.push('B~' + clean(title(el)) + '~' + (el.disabled ? '1' : '0') + '~' + (el.getAttribute('aria-disabled') || ''));
+    }
+    // Deliberately exclude free-form page text/notification counters from the
+    // progress fingerprint; only fields, controls and stage changes count.
+    return progressDigest(parts.join('\u0001'));
+  } catch {
+    return '';
+  }
+}
 
 // Keep ordinary navigation translations scoped to the account-only wizard.
 // Never interpret "accept", "agree", "confirm" or "submit" as a localized Next.
@@ -261,8 +298,12 @@ function billing(root, params) {
     const selection = booleanChoice(groups[0], answer);
     if (selection) return selection;
   }
+  const terms = matches(root, CHECKBOX, TERMS);
   const plan = click(button(root, SUBMIT), 'submit_billing', 'billing.submit');
-  return { ...plan, acceptsTerms: matches(root, CHECKBOX, TERMS).length > 0 };
+  // Only an unchecked terms box would mean this action accepts terms on the
+  // user's behalf. If the account owner has already ticked every terms box,
+  // submitting the remaining billing form does not consent for them.
+  return { ...plan, acceptsTerms: terms.some(el => !chosen(el)) };
 }
 
 function payment(root, params) {
@@ -280,318 +321,13 @@ function paymentFrame(root) {
   return one(frames)?.src;
 }
 
-// Local dev override: identity verification is served by payments.google.com inside
-// the Ads account drawer. The top document only sees the drawer shell, so the same
-// frame handler that serves signup payment cards also fills the SSN identity form.
-const US_STATES = {
-  AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado',
-  CT: 'Connecticut', DE: 'Delaware', DC: 'District of Columbia', FL: 'Florida', GA: 'Georgia',
-  HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois', IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky',
-  LA: 'Louisiana', ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota',
-  MS: 'Mississippi', MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire',
-  NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York', NC: 'North Carolina', ND: 'North Dakota',
-  OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island',
-  SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah', VT: 'Vermont',
-  VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming',
-};
-
-function identityInput(root, pattern) {
-  return one(matches(root, 'input:not([type=hidden]):not([type=file]),textarea', pattern));
-}
-
-function identityDate(raw) {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw || '');
-  return match ? match[2] + '/' + match[3] + '/' + match[1] : '';
-}
-
-function identityPress(el) {
-  // Google Material select opens on mousedown; a bare click() does nothing.
-  const ev = { bubbles: true, cancelable: true, view: window, button: 0 };
-  el.focus?.();
-  el.dispatchEvent(new MouseEvent('mousedown', { ...ev, buttons: 1 }));
-  el.dispatchEvent(new MouseEvent('mouseup', { ...ev, buttons: 0 }));
-  el.dispatchEvent(new MouseEvent('click', { ...ev, buttons: 0, detail: 1 }));
-}
-
-function identityPick(box, name) {
-  // Open a Material select and choose the option by visible text. Doing the
-  // option click on a short timer keeps this working even when the Select
-  // overlay renders asynchronously or synthetic pointer events from the
-  // isolated content-script world are ignored by the page's own listeners.
-  return () => {
-    if (box.getAttribute('aria-expanded') !== 'true') identityPress(box);
-    const choose = () => {
-      const option = one(Array.from(document.querySelectorAll('[role="option"]'))
-        .filter(el => verificationVisible(el) && clean(title(el)) === name));
-      if (!option) return false;
-      identityPress(option);
-      return true;
-    };
-    if (choose()) return;
-    try {
-      box.focus?.();
-      for (const [key, code, keyCode] of [['ArrowDown', 'ArrowDown', 40], ['Enter', 'Enter', 13]]) {
-        box.dispatchEvent(new KeyboardEvent('keydown', { key, code, keyCode, which: keyCode, bubbles: true, cancelable: true }));
-      }
-    } catch { /* keyboard fallback is best-effort */ }
-    for (const delay of [120, 320, 650]) setTimeout(choose, delay);
-  };
-}
-
-function identityState(root, raw) {
-  const box = one(all(root, '[role="combobox"]').filter(el => el.tagName === 'DIV' && /^State\b/i.test(controlName(el))));
-  if (!box) return { error: 'field-missing' };
-  const name = US_STATES[(raw || '').toUpperCase()];
-  if (!name) return { error: 'field-required' };
-  const shown = clean(box.innerText);
-  if (shown === name || shown.endsWith(' ' + name)) return null;
-  return advance(() => identityPick(box, name));
-}
-
-function identityDocType(data) {
-  const kind = String(data?.document_type || '').toLowerCase();
-  if (kind === 'passport') return 'Passport';
-  if (kind === 'state_id') return 'State ID';
-  if (kind === 'green_card') return 'Green Card';
-  return "Driver's License";
-}
-
-function identityFile(img, side) {
-  try {
-    if (!img || !img.data) return null;
-    const mime = img.mimeType || 'image/jpeg';
-    const ext = mime.includes('png') ? 'png' : mime.includes('pdf') ? 'pdf' : 'jpg';
-    const raw = String(img.data).replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
-    const bin = atob(raw);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-    return new File([bytes], side + 'Id.' + ext, { type: mime });
-  } catch {
-    return null;
-  }
-}
-
-function identityAttachFile(input, file) {
-  const dt = new DataTransfer();
-  dt.items.add(file);
-  input.files = dt.files;
-  input.dispatchEvent(new Event('input', { bubbles: true }));
-  input.dispatchEvent(new Event('change', { bubbles: true }));
-}
-
-function identityUpload(buttonEl, img, side) {
-  const file = identityFile(img, side);
-  if (!file) return;
-  const before = new Set(Array.from(document.querySelectorAll('input[type="file"]')));
-  identityUploadBusy.until = Date.now() + 2500;
-  buttonEl.click();
-  let attached = false;
-  const attach = () => {
-    if (attached) return true;
-    // Cloud's file picker is created dynamically on the first Upload click.
-    const fresh = Array.from(document.querySelectorAll('input[type="file"]')).find(el => !before.has(el));
-    if (!fresh) return false;
-    try {
-      identityAttachFile(fresh, file);
-      attached = true;
-      identityUploadBusy.until = Date.now() + 2500;
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  if (attach()) return;
-  for (const delay of [50, 150, 350, 700, 1200]) setTimeout(() => { if (!attached) attach(); }, delay);
-}
-
-function identitySameText(a, b) {
-  return clean(a).toLowerCase() === clean(b).toLowerCase();
-}
-
-function observeIdentityDocument(root, text, data) {
-  const fullName = identityInput(root, /^Full name$/i);
-  const typeBox = one(all(root, '[role="combobox"]').filter(el => el.tagName === 'DIV'
-    && /Select ID type/i.test(controlName(el) + ' ' + clean(el.innerText))));
-  const buttons = all(root, 'button');
-  const uploads = buttons.filter(el => /^Upload$/i.test(title(el)));
-  const deletes = buttons.map(el => clean(el.getAttribute('aria-label'))).filter(Boolean);
-  const hasFront = deletes.some(x => /front of (?:your )?ID/i.test(x));
-  const hasBack = deletes.some(x => /back of (?:your )?ID/i.test(x));
-  const docPage = Boolean(fullName || typeBox || uploads.length
-    || (/Upload your ID/i.test(text) && /Front of ID|Select ID type/i.test(text)));
-  if (!docPage) return null;
-  const state = { stage: 'identity', frame: 'identity', verification: 'required' };
-  // Google removes the uploaded scan and shows this text when its document
-  // check failed after Next; retrying the same rejected image would loop.
-  if (/Try again|Required document is missing|document image.*(?:unclear|blurry|unreadable)|重新上传该证件|无法验证此证件|上传的图片.*(?:模糊|不清晰)/i.test(text)
-      && !hasFront && !hasBack) {
-    return { ...state, ...blocked('document-rejected') };
-  }
-  if (!data || !data.full_name) return { ...state, ...missing('identity') };
-  if (fullName && !identitySameText(fullName.value, data.full_name)) {
-    return { ...state, ...setValue(fullName, data.full_name) };
-  }
-  const targetType = identityDocType(data);
-  if (typeBox && !clean(typeBox.innerText).toLowerCase().includes(targetType.toLowerCase())) {
-    return { ...state, ...advance(() => identityPick(typeBox, targetType)) };
-  }
-  if (identityUploadBusy.until > Date.now()) return { ...state, ...blocked('control-disabled') };
-  if (/Loading…|Loading\.\.\.|Uploading|Checking your document|正在上传|加载中/i.test(text)) {
-    return { ...state, ...blocked('control-disabled') };
-  }
-  if (!hasFront || !hasBack) {
-    if (!data.front || !data.back) return { ...state, ...blocked('field-required') };
-    const btn = !hasFront ? uploads[0] : uploads[uploads.length - 1];
-    if (!btn) return { ...state, ...blocked('control-missing') };
-    if (!enabled(btn)) return { ...state, ...blocked('control-disabled') };
-    const img = !hasFront ? data.front : data.back;
-    const side = !hasFront ? 'front' : 'back';
-    return { ...state, ...advance(() => identityUpload(btn, img, side)) };
-  }
-  const next = one(buttons.filter(el => /^Next$/i.test(title(el))));
-  if (!next) return { ...state, ...blocked('control-missing') };
-  if (!enabled(next)) return { ...state, ...blocked('control-disabled') };
-  return { ...state, ...click(next) };
-}
-
-function observeIdentityAddressStep(root, text, data) {
-  if (identityInput(root, /^First name$/i)) return null;
-  const street = identityInput(root, /^(?:Street address|Address line 1|Street)$/i);
-  const city = identityInput(root, /^City$/i);
-  const zip = identityInput(root, /^Zip(?: code)?$/i);
-  const stateBox = one(all(root, '[role="combobox"]').filter(el => el.tagName === 'DIV' && /^State\b/i.test(controlName(el))));
-  if (!street && !city && !zip && !stateBox) return null;
-  const state = { stage: 'identity', frame: 'identity', verification: 'required' };
-  if (!data || !data.street) return { ...state, ...missing('identity') };
-  if (!street || !city || !zip) return { ...state, ...blocked('unsupported-frame') };
-  const checks = [
-    [street, data.street, identitySameText],
-    [city, data.city, identitySameText],
-    [zip, data.zip, (a, b) => clean(a) === clean(b) || clean(a).startsWith(clean(b) + '-')],
-  ];
-  for (const [input, value, same] of checks) {
-    if (!same(input.value, value)) return { ...state, ...setValue(input, value) };
-    if (input.getAttribute('aria-invalid') === 'true' || !input.validity.valid) return { ...state, ...blocked('field-invalid') };
-  }
-  const chosen = identityState(root, data.state || '');
-  if (chosen) return { ...state, ...chosen };
-  const buttons = all(root, 'button');
-  const finalBtn = one(buttons.filter(el => /^(?:Submit|Verify|Confirm|Done|Submit documents)$/i.test(title(el))));
-  if (finalBtn) return { ...state, ...click(finalBtn, 'submit_identity', 'identity.back') };
-  const next = one(buttons.filter(el => /^Next$/i.test(title(el))));
-  if (!next) return { ...state, ...blocked('control-missing') };
-  return { ...state, ...click(next) };
-}
-
-function observeIdentityFrame(root, request) {
-  const text = title(root);
-  const params = request.params ?? {};
-  if (/Verification in progress|Your documents are being reviewed|We.re reviewing your documents|Under review|审核中|验证审核中/i.test(text)) {
-    return { stage: 'reviewing', frame: 'identity' };
-  }
-  if (/verification failed|verification was unsuccessful|verification denied|documents? (?:were|was) rejected|验证未通过|验证失败/i.test(text)) {
-    return { stage: 'rejected', frame: 'identity' };
-  }
-  if (/More information (?:is )?required|Provide additional (?:information|documents)|需要补充资料/i.test(text)) {
-    return { stage: 'supplement', frame: 'identity' };
-  }
-  if (/Advertiser verification completed|Identity verified|Your verification was successful|Verification successful|身份验证已通过|广告客户验证已完成/i.test(text)) {
-    return { stage: 'verified', frame: 'identity' };
-  }
-  const uploadInstead = one(all(root, 'button').filter(el => /^Upload your ID instead$/i.test(title(el))));
-  if (uploadInstead) {
-    return {
-      stage: 'identity', frame: 'identity', verification: 'required',
-      ack: ['identity.ssn', 'identity.address'],
-      ...click(uploadInstead, 'submit_identity', 'identity.document'),
-    };
-  }
-  const start = one(all(root, 'button').filter(el => /^Start verification$/i.test(title(el))));
-  if (start && /What you.ll need for verification|Your social security number \(SSN\)/i.test(text)) {
-    const idIntro = /Accepted documents|Enter SSN instead|An ID to verify/i.test(text);
-    return {
-      stage: 'identity', frame: 'identity', verification: 'required',
-      ...(idIntro ? { ack: 'identity.document' } : {}),
-      ...click(start),
-    };
-  }
-  const data = params.identity;
-  const documentStep = observeIdentityDocument(root, text, data);
-  if (documentStep) return documentStep;
-  const addressStep = observeIdentityAddressStep(root, text, data);
-  if (addressStep) return addressStep;
-  const first = identityInput(root, /^First name$/i);
-  const last = identityInput(root, /^Last name$/i);
-  const street = identityInput(root, /^Street address$/i);
-  const city = identityInput(root, /^City$/i);
-  const zip = identityInput(root, /^Zip(?: code)?$/i);
-  const dob = identityInput(root, /^Date of birth$/i);
-  // After a last-4 attempt Google retitles this input with the full-SSN notice,
-  // so match the label/notice anywhere instead of anchoring to an exact name.
-  const ssn = identityInput(root, /Social Security number|SSN|Last 4 numbers|Last 4 digits/i);
-  if (!first || !last || !street || !city || !zip || !dob || !ssn) return { stage: 'loading' };
-  const state = { stage: 'identity', frame: 'identity', verification: 'required' };
-  if (!data || !data.full_name) return { ...state, ...missing('identity') };
-  const words = data.full_name.trim().split(/\s+/);
-  const ssnAria = ssn.getAttribute('aria-label') || '';
-  const ssnLabelText = ssn.labels ? Array.from(ssn.labels).map(l => l.innerText).join(' ') : controlName(ssn);
-  // Initial page shows "Last 4 numbers"; once Google has moved to the full-SSN
-  // step it relabels the field (full SSN notice / Edit Social Security number /
-  // ITIN) and asks for 9 digits after a last-4 rejection.
-  const wantsFullSsn = /full SSN|9 digits|ITIN|Edit Social Security number/i.test(text + ' ' + ssnAria + ' ' + ssnLabelText)
-    || !/last 4/i.test(ssnAria);
-  const ssnDigits = String(data.ssn || '').replace(/\D/g, '');
-  const expected = [
-    [first, words[0] || ''],
-    [last, words.slice(1).join(' ')],
-    [street, data.street || ''],
-    [city, data.city || ''],
-    [zip, data.zip || ''],
-    [dob, identityDate(data.dob)],
-    [ssn, wantsFullSsn ? ssnDigits : ssnDigits.slice(-4)],
-  ];
-  if (expected.some(([, value]) => !value)) return { ...state, ...blocked('field-required') };
-  for (const [input, value] of expected) {
-    // Google masks the SSN input as four bullets once it loses focus. Treat a
-    // four-bullet value as already filled; comparing it with the digits would
-    // rewrite the field forever and never reach State/Submit.
-    const masked = input === ssn && /^[•●∙·]+$/.test(clean(input.value)) && clean(input.value).length === value.length;
-    if (!masked && clean(input.value) !== value) return { ...state, ...setValue(input, value) };
-    if (input.getAttribute('aria-invalid') === 'true' || !input.validity.valid) return { ...state, ...blocked('field-invalid') };
-  }
-  const chosenState = identityState(root, data.state || '');
-  if (chosenState) return { ...state, ...chosenState };
-  return { ...state, ...click(one(all(root, 'button').filter(el => /^Submit$/i.test(title(el)))), 'submit_identity', 'identity.ssn') };
-}
-
-// The address-standardisation confirmation is rendered by payments in a separate
-// modal iframe. Accept Google's suggested (already selected) address with Confirm.
-function observeAddressModalFrame(root, request) {
-  const text = title(root);
-  if (!/Confirm your address/i.test(text)) return blocked('unsupported-frame');
-  const confirm = one(all(root, 'button').filter(el => /^Confirm$/i.test(title(el))));
-  if (!confirm) return blocked('unsupported-frame');
-  const state = { stage: 'identity', frame: 'identity', verification: 'required', ack: 'identity.ssn' };
-  return { ...state, ...click(confirm, 'submit_identity', 'identity.address') };
-}
-
 // A framed payment form has no authority to select a customer. The bridge
 // binds it to the visible frame of a separately verified Ads signup document.
 function observePaymentFrame(request) {
   if (window === window.top || location.ancestorOrigins?.length !== 1
       || location.ancestorOrigins[0] !== 'https://ads.google.com'
-      || !['https://pay.google.com', 'https://payments.google.com'].includes(location.origin)) return blocked('unsupported-frame');
-  if (location.pathname.includes('/identityverification')) {
-    const identityRoot = activeRoot();
-    if (!identityRoot) return blocked('ambiguous-dialog');
-    return observeIdentityFrame(identityRoot, request);
-  }
-  if (location.pathname.includes('/modaliframe')) {
-    const modalRoot = activeRoot();
-    if (!modalRoot) return blocked('ambiguous-dialog');
-    return observeAddressModalFrame(modalRoot, request);
-  }
-  if (request.mode === 'check') return blocked('unsupported-frame');
+      || !['https://pay.google.com', 'https://payments.google.com'].includes(location.origin)
+      || request.mode === 'check') return blocked('unsupported-frame');
   const root = activeRoot();
   if (!root) return blocked('ambiguous-dialog');
   const interruption = signupInterruption(root);
@@ -764,11 +500,17 @@ function nextAction(stage, root, params) {
     case 'settings': return settings(root, params);
     case 'billing': return billing(root, params);
     case 'payment': return payment(root, params);
-    case 'terms': return click(find(root, CHECKBOX, TERMS), 'terms', 'terms');
+    // Ads terms are an explicit human confirmation. Never tick the checkbox or
+    // click the terms action on the user's behalf, even when an older task
+    // still carries a historical `terms` grant. This is a read-state flag (not
+    // an error) so Flow can first acknowledge the previous step's receipt.
+    case 'terms': return { manualTerms: true };
     case 'pay': {
       const money = paymentAmount(root);
       if (!money) return blocked('amount-unconfirmed');
-      return { ...click(button(root, /^(?:Pay now|立即付款)$/i), 'pay', 'pay'), ...money };
+      // Payments are always owner-operated. Keep amount evidence for the
+      // read-only UI, but never build a click plan for Pay now.
+      return { ...money, manualPayment: true };
     }
     case 'receipt': return click(button(root, /^(?:OK|Done|确定)$/i));
     case 'created': return click(button(root, CONTINUE_ACCOUNT));
@@ -839,11 +581,6 @@ function observeDocument(request, url, landing, signup, policy) {
   if (task?.error) {
     return { stage: 'verification', verification: 'required', error: task.error, ...account };
   }
-  if (task?.target) {
-    const verification = { stage: 'verification', verification: 'required', ...account };
-    if (request.mode === 'check') return verification;
-    return { ...verification, ...click(task.target) };
-  }
   const stage = WORKSPACE_PATH.test(url.pathname) ? 'workspace' : classify(root, signup, policy);
   const state = { stage, language: document.documentElement.lang, ...account };
   if (account.error) return state;
@@ -858,6 +595,8 @@ function observeDocument(request, url, landing, signup, policy) {
   else if (['billing', 'payment', 'terms'].includes(stage)) state.billing = 'required';
   if (['reviewing', 'verified', 'rejected', 'supplement'].includes(stage)) state.verification = stage;
   else if (['verification', 'identity'].includes(stage)) state.verification = 'required';
+  const consentBoxes = matches(root, CHECKBOX, TERMS);
+  if (consentBoxes.length && consentBoxes.every(chosen)) state.termsAccepted = true;
   if (request.mode === 'check') return state;
   if (request.mode === 'create' && !params.email) return { ...state, error: 'identity-missing' };
   if (stage === 'verification') {
@@ -869,6 +608,8 @@ function observeDocument(request, url, landing, signup, policy) {
 function blockedAction(request, plan) {
   if (request.mode === 'check') return 'read-only';
   if (plan.manualVerification) return plan.error || 'verification-manual';
+  if (plan.manualTerms) return 'terms-manual';
+  if (plan.manualPayment) return 'payment-manual';
   if (request.expectedStage !== plan.stage) return 'stage-changed';
   if ((request.expectedNavigationKey !== undefined && request.expectedNavigationKey !== plan.navigationKey)
       || (request.expectedNavigation !== undefined && request.expectedNavigation !== plan.navigation)) return 'stage-changed';
@@ -897,6 +638,10 @@ export async function handleSignup(request) {
   let plan = request.type === TYPE + '-frame' ? observePaymentFrame(request) : observedPage(request);
   if (request.action === 'read') {
     const { run, ...publicState } = plan;
+    if (plan.stage && !['unknown', 'loading'].includes(plan.stage)) {
+      const progressKey = pageProgressKey(plan.stage);
+      if (progressKey) publicState.progressKey = progressKey;
+    }
     return publicState;
   }
   const error = blockedAction(request, plan);

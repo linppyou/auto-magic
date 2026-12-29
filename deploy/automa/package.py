@@ -13,7 +13,7 @@ from pathlib import Path
 import httpx
 
 VERSION = "1.29.12"
-REVISION = "0.3.4"
+REVISION = "0.3.9"
 NAME = "Auto Magic · Automa 本机预览"
 UPSTREAM = (
     f"https://github.com/AutomaApp/automa/releases/download/v{VERSION}/automa-chrome-v{VERSION}.zip"
@@ -137,7 +137,7 @@ def manifest(original: dict) -> dict:
                     "https://ads.google.com/aw/accountaccess/users*",
                     "https://console.cloud.google.com/projectcreate*",
                 ],
-                "js": ["ads-api-setup.js"],
+                "js": ["ads-context.js", "ads-api-setup.js"],
                 "run_at": "document_idle",
                 "all_frames": False,
             },
@@ -147,7 +147,7 @@ def manifest(original: dict) -> dict:
                     "https://console.cloud.google.com/apis/api/googleads.googleapis.com/metrics*",
                     "https://console.cloud.google.com/google/ads-apis/overview*",
                 ],
-                "js": ["ads-cloud.js"],
+                "js": ["ads-context.js", "ads-cloud.js"],
                 "run_at": "document_idle",
                 "all_frames": False,
             },
@@ -263,6 +263,7 @@ def build(output: Path = OUTPUT) -> Path:
             "auto-magic.html",
             "auto-magic.js",
             "ads-bridge.js",
+            "ads-context.js",
             "ads-api-setup.js",
             "ads-cloud.js",
             "ads-onboarding.automa.json",
