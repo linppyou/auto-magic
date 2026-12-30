@@ -39,7 +39,7 @@ deploy/host/upload.sh
 | 服务器路径 | 内容 |
 | --- | --- |
 | `/opt/auto-magic/releases/<构建时间>/` | 已部署应用、构建文件与 Compose 配置 |
-| `/opt/auto-magic/data/` | 安装器、公开信任根和已签名更新包 |
+| `/opt/auto-magic/data/` | 安装器、公开信任根、客户端更新包和独立存放的 Automa 插件包 |
 | `/opt/auto-magic/private/db.env` | 数据库凭据，仅限服务器管理员 |
 | `/www/server/panel/vhost/nginx/auto-magic.ppspace.xyz.conf` | 站点配置。仓库副本见 [nginx.conf](./nginx.conf) |
 | `/opt/auto-magic/challenge/` | Certbot HTTP 验证目录，保留以便自动续证 |

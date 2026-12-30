@@ -5,6 +5,7 @@ base=/opt/auto-magic
 build=$(basename "$PWD")
 [ "$PWD" = "$base/releases/$build" ]
 [ -s "$base/data/root.json" ]
+install -d -m 0700 -o 10001 -g 10001 "$base/data/plugin-packages"
 printf 'AM_BUILD=%s\n' "$build" > build.env
 compose() {
   docker compose --env-file "$base/private/db.env" --env-file build.env -p auto-magic -f compose.yaml "$@"
@@ -20,5 +21,6 @@ else
   compose up -d --wait --wait-timeout 100
 fi
 curl -fsS http://127.0.0.1:18793/ >/dev/null
+compose exec -T api test -w /data/plugin-packages
 ln -sfn "$PWD" "$base/next"
 mv -Tf "$base/next" "$base/current"

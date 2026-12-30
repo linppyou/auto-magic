@@ -31,6 +31,7 @@ services:
       - /opt/auto-magic/data/root.json:/data/root.json:ro
       - /opt/auto-magic/data/installers:/data/installers:ro
       - /opt/auto-magic/data/packages:/data/packages
+      - /opt/auto-magic/data/plugin-packages:/data/plugin-packages
     ports: ["127.0.0.1:18793:8000"]
     networks: [backend, storage]
     read_only: true
