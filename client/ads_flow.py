@@ -214,8 +214,13 @@ class Flow:
         target = self._params()
         if not any(target.values()):
             raise Pause(ERRORS["identity-missing"])
+        def gmail_value(raw):
+            text = str(raw or "").strip().lower()
+            local, sep, domain = text.partition("@")
+            return local.replace(".", "") + "@gmail.com" if sep and domain in {"gmail.com", "googlemail.com"} else text
         for key, value in target.items():
-            if value and value != observed.get(key):
+            same = gmail_value(value) == gmail_value(observed.get(key)) if key == "email" else value == observed.get(key)
+            if value and not same:
                 raise Pause(ERRORS["identity-mismatch"])
         cid = observed.get("cid", "")
         if cid and (len(cid) != 10 or not cid.isascii() or not cid.isdigit()):

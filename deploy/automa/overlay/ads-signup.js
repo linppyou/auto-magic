@@ -40,6 +40,14 @@ export const button = (root, name) => find(root, BUTTON, name);
 export const chosen = el => el.checked === true || el.getAttribute('aria-checked') === 'true'
   || el.getAttribute('aria-pressed') === 'true' || Boolean(el.querySelector('input:checked'));
 
+// Gmail ignores dots in the local part; googlemail.com is an alias for gmail.com.
+export function gmailNorm(value) {
+  const text = String(value ?? '').toLowerCase();
+  const [local, domain, ...rest] = text.split('@');
+  return rest.length === 0 && domain && (domain === 'gmail.com' || domain === 'googlemail.com')
+    ? local.replaceAll('.', '') + '@gmail.com' : text;
+}
+
 export function currentAccount(params, signup) {
   // Don't accept identity proof from form fields, suggested domains or a message in the page body.
   const cids = new Set();
@@ -59,7 +67,7 @@ export function currentAccount(params, signup) {
   for (const text of texts.map(clean)) {
     for (const match of text.matchAll(/\b\d{3}-\d{3}-\d{4}\b/g)) cids.add(match[0].replaceAll('-', ''));
     for (const match of text.matchAll(/[a-z0-9_.%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi)) {
-      emails.add(match[0].toLowerCase());
+      emails.add(gmailNorm(match[0]));
     }
   }
   const titleCid = clean(document.title).match(/^\d{3}-\d{3}-\d{4}\b/);
@@ -69,7 +77,7 @@ export function currentAccount(params, signup) {
   if (cids.size === 1) identity.cid = one([...cids]);
   if (emails.size > 1 || cids.size > 1) return { identity, error: 'identity-ambiguous' };
 
-  const email = clean(params.email).toLowerCase();
+  const email = gmailNorm(clean(params.email));
   const cid = clean(params.cid).replaceAll('-', '');
   if ((cid && identity.cid && cid !== identity.cid) || (email && identity.email && email !== identity.email)) {
     return { identity, error: 'identity-mismatch' };

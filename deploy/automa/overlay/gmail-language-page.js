@@ -1,6 +1,13 @@
 import { gmailAccountPath, isEnglish, LANGUAGE_MESSAGE, SETTINGS_HASH } from '@/workflowEngine/gmail-language';
 import { googleAppsFrame, GOOGLE_APPS_MENU_MESSAGE } from '@/workflowEngine/google-ads';
 
+function gmailNorm(value) {
+  const text = String(value ?? '').toLowerCase();
+  const [local, domain, ...rest] = text.split('@');
+  return rest.length === 0 && domain && (domain === 'gmail.com' || domain === 'googlemail.com')
+    ? local.replaceAll('.', '') + '@gmail.com' : text;
+}
+
 function languageSelect() {
   const matches = Array.from(document.querySelectorAll('select')).filter(select =>
     select.getClientRects().length > 0
@@ -30,10 +37,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     for (const profile of profiles) {
       if (!profile.getClientRects().length) continue;
       const label = profile.getAttribute('aria-label') || profile.title || '';
-      for (const match of label.toLowerCase().matchAll(/[a-z0-9_.%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g)) emails.add(match[0]);
+      for (const match of label.toLowerCase().matchAll(/[a-z0-9_.%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g)) emails.add(gmailNorm(match[0]));
     }
     if (!emails.size) return;
-    if (emails.size !== 1 || !emails.has(message.email)) {
+    if (emails.size !== 1 || !emails.has(gmailNorm(message.email))) {
       respond({ mismatch: true });
       return;
     }

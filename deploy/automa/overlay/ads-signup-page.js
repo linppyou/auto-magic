@@ -15,7 +15,7 @@ const WORKSPACE_PATH = /^\/aw\/(?:campaigns|overview|accountoverview)\/?$/;
 const POLICY_PATH = /^\/aw\/policy\/account\/?$/;
 const TARGETS = /^\/(?:aw\/(?:signup(?:\/.*)?|policy\/account|campaigns|overview|accountoverview)|signup|nav\/selectaccount)?\/?$/;
 const SUBMIT = /^(?:Submit|Submit answer|提交|提交回答)$/i;
-const WEBSITE_FIELD = /^(?:Website URL|Enter (?:a )?(?:web ?page |website )?URL|网站网址)(?:\s*(?:\(required\)|\*))?$/i;
+const WEBSITE_FIELD = /^(?:Website URL|Enter (?:a )?(?:web ?page |website )?URL|网站网址)(?:\s*(?:[,(]\s*(?:required|必填|必須|필수|obligatorio|obligatoire)\s*\)?|\*))?$/i;
 const TEXT_FIELD = 'input[type=text],input[type=url],input[type=search],input:not([type]),textarea';
 const actionsUsed = new Set();
 
@@ -58,11 +58,17 @@ function selectOption(element, match) {
       element.dispatchEvent(new Event('change', { bubbles: true }));
     });
   }
-  const selected = clean(element.getAttribute('aria-valuetext') || element.value || element.innerText)
+  // Material comboboxes expose the label and selected value as separate
+  // aria-labelledby nodes; innerText contains both ("Profile type Individual").
+  const labelled = (element.getAttribute('aria-labelledby') || '').split(/\s+/)
+    .map(id => document.getElementById(id)).filter(Boolean);
+  const selected = clean(element.getAttribute('aria-valuetext') || element.value
+    || (labelled.length > 1 ? labelled[labelled.length - 1].innerText : element.innerText))
     .replace(/ arrow_drop_down$/, '');
   if (match(selected, element.getAttribute('data-value'))) return null;
   if (element.getAttribute('aria-expanded') !== 'true') return click(element);
-  const list = document.getElementById(element.getAttribute('aria-controls')) || one(all(document, '[role="listbox"]'));
+  let list = document.getElementById(element.getAttribute('aria-controls'));
+  if (!list || !list.querySelector('[role="option"]')) list = one(all(document, '[role="listbox"]'));
   if (!list) return blocked('listbox-missing');
   const option = one(all(list, '[role="option"]').filter(opt => match(title(opt), opt.getAttribute('data-value'))));
   return click(option);
@@ -115,7 +121,7 @@ function website(root, params, selectors, operation) {
 function reviewFields(root, selectors) {
   const fields = [
     /^(?:Describe what makes your business unique|Business description)$/i,
-    /^(?:What specific products or services are you advertising in this campaign|What products or services is your business advertising)\?$/i,
+    /^(?:(?:What specific products or services are you advertising in this campaign|What products or services is your business advertising)\?|Enter product or service)$/i,
     /^Select web pages to get relevant image suggestions for your ads$/i,
   ];
   const area = (index, selector) => section(root, fields[index], selector, fields.filter((_, i) => i !== index));
@@ -123,7 +129,8 @@ function reviewFields(root, selectors) {
   const insights = one(all(root, 'business-insights-view'));
   const combined = insights && fields.every(label => find(insights, LABEL, label)) ? insights : null;
   const description = area(0, 'textarea') || combined;
-  const products = area(1, 'input,' + CHIP) || combined;
+  const productInput = find(root, 'input', fields[1]);
+  const products = area(1, 'input,' + CHIP) || combined || productInput?.parentElement || null;
   const pages = area(2, CHECKBOX + ',[aria-pressed]');
   const descriptionLabel = controlLabel(selectors, 'review.description');
   const productLabel = controlLabel(selectors, 'review.product');
@@ -235,6 +242,9 @@ function fill(root, fields, data, required, scope, selectors) {
 function billing(root, params, selectors) {
   const data = params.billing;
   if (!data) return missing('billing');
+  const cardOption = one(all(root, '[role="option"]').filter(opt =>
+    /^(?:Add credit or debit card|添加信用卡或借记卡)(?:$|\s)/i.test(title(opt))));
+  if (cardOption) return click(cardOption);
   const profile = button(root, /^(?:Create a payments profile|Create new payments profile|创建付款资料)$/i);
   const method = button(root, /^(?:Add payment method|Add credit or debit card|添加付款方式|添加信用卡)$/i);
   if (profile && !matches(root, FIELD, billingFields[0][1]).length) return click(profile);
@@ -242,19 +252,20 @@ function billing(root, params, selectors) {
 
   const create = button(root, /^(?:Create|创建)$/i);
   if (create && /payments profile|付款资料/i.test(title(root))) {
-    const type = find(root, SELECT, /^(?:Profile type|Account type|资料类型|账号类型)$/i);
+    const type = find(root, SELECT, /^(?:(?:Profile type|Account type|资料类型|账号类型))(?:\s+(?:Organization|Individual|Nonprofit|Government|个人|组织|非营利组织|政府))?$/i);
     if (type) {
-      const choice = selectOption(type, name => /^(?:Individual|个人)$/i.test(name));
+      const choice = selectOption(type, name => /^(?:Individual|个人)(?:\s|$)/i.test(name));
       if (choice) return choice;
     }
     const field = fill(root, billingFields, data, ['name', 'zip'], 'billing', selectors);
     return field || click(create, 'submit_billing', 'billing.profile');
   }
-  if (all(root, 'iframe').some(frame => /payments\.google|pay\.google|payments\.googleusercontent/.test(frame.src))) {
+  const submit = namedButton(root, SUBMIT, selectors, 'billing.submit');
+  if (!submit && all(root, 'iframe').some(frame => /payments\.google|pay\.google|payments\.googleusercontent/.test(frame.src))) {
     return blocked('payment-frame');
   }
   for (const [pattern, answer] of [
-    [/Want personalized guidance|个性化指导/i, data.advisor_contact],
+    [/Want personalized guidance|个性化指导/i, typeof data.advisor_contact === 'boolean' ? data.advisor_contact : false],
     [/Get tips, promo offers|new feature invitations by email|通过电子邮件.*优惠/i, data.email_promotions],
   ]) {
     const groups = matches(root, '[role="radiogroup"],fieldset', pattern);
@@ -263,14 +274,14 @@ function billing(root, params, selectors) {
     const selection = booleanChoice(groups[0], answer);
     if (selection) return selection;
   }
-  const plan = click(namedButton(root, SUBMIT, selectors, 'billing.submit'), 'submit_billing', 'billing.submit');
+  const plan = click(submit, 'submit_billing', 'billing.submit');
   return { ...plan, acceptsTerms: matches(root, CHECKBOX, TERMS).length > 0 };
 }
 
 function payment(root, params, selectors) {
   if (!params.billing) return missing('billing');
   const field = fill(root, paymentFields, params.billing, ['card_number', 'expiry', 'cvv'], 'payment', selectors);
-  return field || click(namedButton(root, /^(?:Save|保存)$/i, selectors, 'payment.save'), 'save_payment', 'payment.card');
+  return field || click(namedButton(root, /^(?:Save(?: card)?|保存(?:卡|卡片)?)$/i, selectors, 'payment.save'), 'save_payment', 'payment.card');
 }
 
 function paymentFrame(root) {
@@ -279,7 +290,13 @@ function paymentFrame(root) {
     return ['https://pay.google.com', 'https://payments.google.com'].includes(url.origin)
       && !url.username && !url.password;
   });
-  return one(frames)?.src;
+  const modal = frames.filter(el => {
+    const rect = el.getBoundingClientRect();
+    const path = new URL(el.src).pathname;
+    return rect.width > 0 && rect.height > 0
+      && (/\/modaliframe\/?$/.test(path) || el.id === 'paymentsModalIframe');
+  });
+  return (modal.length ? one(modal) : one(frames))?.src;
 }
 
 // A framed payment form has no authority to select a customer. The bridge
@@ -304,6 +321,12 @@ function observePaymentFrame(request) {
     if (request.probeOnly) return { stage: 'billing' };
     if (request.operation) return { stage: 'billing', error: 'operation-wrong-stage' };
     return {stage: 'billing', ...billing(root, request.params, request.selectors)};
+  }
+  // The newer payments buyflow uses modaliframe for the profile/method
+  // dialogs and keeps the final terms + Submit controls on the outer Ads page.
+  if (/Create (?:a |new )?payments profile|Add payment method|Add credit or debit card|By continuing, you agree to the Google Ads Terms|Confirm your account and payment settings|Want personalized guidance|创建付款资料|添加付款方式/i.test(title(root))) {
+    if (request.operation) return { stage: 'billing', error: 'operation-wrong-stage' };
+    return { stage: 'billing', ...billing(root, request.params, request.selectors) };
   }
   return blocked('unsupported-frame');
 }
@@ -571,7 +594,7 @@ function observedPage(request) {
   if (policy || stage === 'workspace') state.account = 'existing';
   else if (stage === 'created') state.account = 'created';
   else if (signup) state.account = 'signup';
-  if (/ending in\s*\d{4}\s*Change|Payment method saved/i.test(title(root))) state.billing = 'saved';
+  if (/ending in\s*\d{4}\s*Change|Payment method saved|(?:Visa|Mastercard|American Express|Discover)\s*[•*·]{2,}\d{4}\s*Change/i.test(title(root))) state.billing = 'saved';
   else if (['billing', 'payment', 'terms'].includes(stage)) state.billing = 'required';
   if (['reviewing', 'verified', 'rejected', 'supplement'].includes(stage)) state.verification = stage;
   else if (['verification', 'identity'].includes(stage)) state.verification = 'required';

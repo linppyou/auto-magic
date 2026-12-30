@@ -184,6 +184,7 @@
     const state = await chrome.tabs.sendMessage(tabId, {
       ...request, type: 'auto-magic:ads-signup-frame', params: { billing: request.params.billing },
     }, { documentId: paymentDocument }).catch(() => null);
+    if (state && state.stage === 'billing' && state.error === 'control-missing') return false;
     if (!state || state.error === 'unsupported-frame') {
       return command.paymentDocument ? { error: 'payment-frame' } : null;
     }
@@ -338,6 +339,11 @@
           && doc.frames.some(frame => frame.parentFrameId === 0
             && /^https:\/\/(?:pay|payments)\.google\.com\//.test(frame.url))) {
         const state = await framedStep(doc, command);
+        if (state === false) {
+          const value = await chrome.tabs.sendMessage(tabId,
+            { ...request, type: 'auto-magic:ads-signup' }, { documentId });
+          return { ...value, documentId, onPolicy: /^\/aw\/policy\/account\/?$/.test(url.pathname) };
+        }
         if (state) return state;
       }
       if (command.paymentDocument) return { error: 'page-changed' };
