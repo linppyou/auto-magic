@@ -2,10 +2,12 @@
 
 import re
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from ipaddress import ip_address
 
-from .api import HubError, LocalAPI, _group, _id
+from ..google_otp import normalize_otp_secret
+from .api import HubError, HubTeamChanged, LocalAPI, _group, _id
 
 _ID = re.compile(r"[1-9][0-9]{0,31}")
 _UNKNOWN = "创建结果待核对，请在 Hubstudio 查看新环境并从原任务继续。"
@@ -33,37 +35,17 @@ class Provision:
     marker: str
     checkpoint: Callable[[str, str], None]
     password: str
+    otp_secret: str
     name: str
     group: str
     team: str
+    trace: Callable = nullcontext
 
     def _rows(self, endpoint: str, **filters) -> Iterator[dict]:
         # Hub's name filter may also return partial matches. Consume all pages
         # and only use exact matches, without retaining unrelated account data.
-        count = 0
-        for page in range(1, 101):
-            data = self.api._request(
-                endpoint, {**filters, "current": page, "size": 200}, timeout=self.api.list_timeout
-            )
-            self.team = _group(data, self.team)
-            rows = data.get("list")
-            total = _id(data.get("total"))
-            if not isinstance(rows, list) or ("total" in data and not total.isdecimal()):
-                raise HubError("Hubstudio 未返回完整的查询结果。")
-            for row in rows:
-                if not isinstance(row, dict):
-                    raise HubError("Hubstudio 返回的记录格式不正确。")
-                self.team = _group(row, self.team)
-                yield row
-            count += len(rows)
-            if total:
-                if count == int(total):
-                    return
-                if count > int(total) or not rows:
-                    break
-            elif len(rows) < 200:
-                return
-        raise HubError("Hubstudio 查询结果不完整，无法核对是否已经创建。")
+        for rows, self.team in self.api._pages(endpoint, self.team, **filters):
+            yield from rows
 
     @property
     def signature(self):
@@ -153,27 +135,44 @@ class Provision:
         return bool(gmail)
 
     def _gmail_payload(self) -> dict | None:
-        matches = [
-            item
-            for item in self._rows("account/list", accountName=self.email)
-            if str(item.get("siteName") or "").casefold() == "gmail"
-            and str(item.get("accountName") or "").casefold() == self.email.casefold()
-        ]
-        if len(matches) > 1:
-            raise HubError("Hubstudio 有多条相同的 Gmail 记录，请先核对。")
+        try:
+            account, self.team = self.api._gmail_account(self.email, self.team)
+        except HubError as exc:
+            if self.password or self.otp_secret or isinstance(exc, HubTeamChanged):
+                raise
+            return None
+        if account is None:
+            if not self.password:
+                return None
+            payload = dict(
+                siteName="Gmail", name=self.email, accountName=self.email, accountPassword=self.password
+            )
+            if self.otp_secret:
+                payload["otpSecret"] = self.otp_secret
+            return payload
+
+        password, saved = account.get("accountPassword"), account.get("otpSecret")
+        if not isinstance(password, str) or not password or not isinstance(saved, str):
+            return None
+        normalized = normalize_otp_secret(saved)
+        if (saved and not normalized) or not isinstance(account.get("name"), str):
+            return None
+        if self.password and password != self.password:
+            raise HubError("已有 Gmail 的资料与任务不一致，请先核对。")
+        if self.otp_secret and normalized and normalized != self.otp_secret:
+            raise HubError("已有 Gmail 的两步验证设置与任务不一致，请在 HubStudio 核对。")
+        if not (self.password or self.otp_secret or normalized):
+            return None
+
+        # For an existing Gmail, send only the values already stored in HubStudio.
         payload = dict(
-            siteName="Gmail", name=self.email, accountName=self.email, accountPassword=self.password
+            siteName="Gmail",
+            name=account["name"],
+            accountName=account["accountName"],
+            accountPassword=password,
         )
-        if matches:
-            account = matches[0]
-            # Do not copy an enrolled factor or try to replace a hidden credential.
-            if account.get("otpSecret") != "" or not account.get("accountPassword"):
-                return None
-            if account.get("accountPassword") != self.password:
-                raise HubError("已有 Gmail 的资料与任务不一致，请先核对。")
-            if not isinstance(account.get("name"), str):
-                return None
-            payload.update(name=account["name"], accountName=account["accountName"])
+        if normalized:
+            payload["otpSecret"] = saved
         return payload
 
     def run(self, code: str, pending: str) -> str:
@@ -182,7 +181,11 @@ class Provision:
             raise HubError("缺少有效的环境创建标识或邮箱。")
         if pending not in {"", "creating", "created", "binding", "ready", "manual"}:
             raise HubError("未知环境创建阶段，请核对原任务。")
-        bind = bool(self.password) and pending != "manual"
+        if self.otp_secret:
+            self.otp_secret = normalize_otp_secret(self.otp_secret)
+            if not self.otp_secret:
+                raise HubError("请填写有效的 Google 两步验证密钥。")
+        bind = pending != "manual"
         if code:
             if not _ID.fullmatch(code):
                 raise HubError("待核对的环境 ID 无效。")
@@ -192,34 +195,40 @@ class Provision:
                 raise HubError(_UNKNOWN)
             if self.group and self.api.list_groups().count(self.group) != 1:
                 raise HubError("所选分组不可用，请重新核对环境分组。")
-            code = self._find_by_name()
+            with self.trace("hub.lookup"):
+                code = self._find_by_name()
             if not code and pending == "creating":
                 raise HubError(_UNKNOWN)
             if not code:
                 if bind:
-                    bind = self._gmail_payload() is not None
-                code = self._create()
+                    with self.trace("hub.account"):
+                        bind = self._gmail_payload() is not None
+                with self.trace("hub.create"):
+                    code = self._create()
             self.team = _group({"groupCode": self.api.groups.get(code)}, self.team)
             self.api.groups[code] = self.team
             self.checkpoint("created", code)
 
-        linked = self._verify_environment(code)
+        with self.trace("hub.verify"):
+            linked = self._verify_environment(code)
         if not linked and pending in {"binding", "ready"}:
             raise HubError(_LINK_PENDING)
         if not linked and bind:
-            payload = self._gmail_payload()
+            with self.trace("hub.account"):
+                payload = self._gmail_payload()
             if payload is None:
                 self.checkpoint("manual", code)
                 return code
             self.checkpoint("binding", code)
-            try:
-                self.api._request(
-                    "container/add-account", dict(payload, containerCode=int(code)), timeout=20
-                )
-            except HubError:
-                pass
-            linked = self._verify_environment(code)
-            if not linked:
-                raise HubError(_LINK_PENDING)
+            with self.trace("hub.bind"):
+                try:
+                    self.api._request(
+                        "container/add-account", dict(payload, containerCode=int(code)), timeout=20
+                    )
+                except HubError:
+                    pass
+                linked = self._verify_environment(code)
+                if not linked:
+                    raise HubError(_LINK_PENDING)
         self.checkpoint("ready" if linked else "manual", code)
         return code

@@ -162,6 +162,33 @@ class Channel(Base):
     active_id: Mapped[str | None] = mapped_column(ForeignKey("release_policies.release_id"))
 
 
+class PluginHead(Base):
+    __tablename__ = "plugin_heads"
+    plugin: Mapped[str] = mapped_column(String(32), primary_key=True)
+    revision: Mapped[int] = mapped_column(BigInteger)
+
+
+class PluginRelease(Base):
+    __tablename__ = "plugin_releases"
+    plugin: Mapped[str] = mapped_column(ForeignKey("plugin_heads.plugin"), primary_key=True)
+    version: Mapped[str] = mapped_column(String(32), primary_key=True)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    protocol: Mapped[int]
+    min_client: Mapped[str] = mapped_column(String(32))
+    max_client: Mapped[str | None] = mapped_column(String(32))
+    artifact_id: Mapped[str] = mapped_column(String(128), unique=True)
+    sha256: Mapped[str] = mapped_column(String(64))
+    size: Mapped[int] = mapped_column(BigInteger)
+    signed_metadata: Mapped[bytes] = mapped_column(deferred=True)
+    changelog: Mapped[str] = mapped_column(Text)
+    published_by: Mapped[str] = mapped_column(ForeignKey("members.username"))
+    published_at: Mapped[datetime]
+    __table_args__ = (
+        Index("ix_plugin_releases_revision", "plugin", "revision", unique=True),
+        Index("ix_plugin_releases_protocol_revision", "plugin", "protocol", "revision"),
+    )
+
+
 class Target(Base):
     __tablename__ = "release_targets"
     release_id: Mapped[str] = mapped_column(ForeignKey("release_policies.release_id"), primary_key=True)

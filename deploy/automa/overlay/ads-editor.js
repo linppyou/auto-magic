@@ -103,6 +103,10 @@ export function releaseGraph(flow) {
     id = edge?.target;
   }
   if (steps.length !== nodes.length) throw connectionError();
+  if (nodes.find(n=>n.label==='trigger')?.data?.adsSchema === 1
+      && steps.length === labels.length-1 && steps.every((n,i) => n.label === labels[i] && !n.data.actions)) {
+    return { nodes:steps, edges:links };
+  }
   return { schemaVersion: 2, nodes: steps, edges: links };
 }
 
@@ -118,9 +122,11 @@ const identity = [
   ['manages_others', '代管其他组织账号', 'choice'], ['payer_self', '本人支付广告费', 'choice'],
   ['eu_political', '投放欧盟政治广告', 'choice'],
 ];
+const apiActions = ['create_project','enable_api','apply_explorer'];
 const actions = [
   ['settings', '确认账号设置'], ['save_payment', '保存付款方式'], ['terms', '接受条款'],
   ['submit_billing', '提交账单资料'], ['submit_identity', '提交验证资料'], ['pay', '一次性付款'],
+  ['create_project', '创建独立 Cloud 项目'], ['enable_api', '启用 Google Ads API'], ['apply_explorer', '申请 Explorer 权限'],
 ];
 
 function control(section, [key, label, type = 'text']) {
@@ -159,9 +165,10 @@ function panel() {
     '<option value="json">JSON</option><option value="excel">Excel 单行</option></select></label></div>' +
     '<section id="am-input"><div class="grid"><label>任务编号<input name="task_id"></label>' +
     '<label>任务模式<select name="mode"><option value="check">仅检查状态</option><option value="resume">接续开户</option>' +
-    '<option value="create">首次开户</option></select></label><label>Google 邮箱<input name="email" type="email"></label>' +
+    '<option value="create">首次开户</option><option value="api">Ads API 接入</option></select></label><label>Google 邮箱<input name="email" type="email"></label>' +
     '<label>Ads CID<input name="cid"></label></div><section id="am-extra" hidden>' +
     '<label>网站地址<input name="website_url"></label>' +
+    '<label>Cloud 项目 ID（留空跳过 API，new 需单独授权创建）<input name="api_project"></label>' +
     '<details><summary>付款资料</summary><div class="grid">' + billing.map(f => control('billing', f)).join('') +
     '</div></details><details><summary>验证资料</summary><div class="grid">' + identity.map(f => control('identity', f)).join('') +
     '</div></details><details><summary>本次任务预授权</summary><div class="grid">' +
@@ -194,6 +201,12 @@ async function formTask(data, environment) {
   const params = { email: data.get('email'), cid: data.get('cid') };
   const task = { task_id: data.get('task_id'), environment, mode, params };
   if (mode === 'check') return task;
+  const project = data.get('api_project');
+  if (project) params.api_project = project;
+  if (mode === 'api') {
+    task.authorization = { actions: data.getAll('actions').filter(key => apiActions.includes(key)) };
+    return task;
+  }
   params.website_url = data.get('website_url');
   for (const [name, fields] of Object.entries({ billing, identity })) {
     const group = {};
@@ -229,7 +242,16 @@ export function runAdsDraft(workflow) {
     dialog.querySelector('#am-json').hidden = fields.source.value !== 'json';
     dialog.querySelector('#am-excel').hidden = fields.source.value !== 'excel';
   };
-  fields.mode.onchange = () => { dialog.querySelector('#am-extra').hidden = fields.mode.value === 'check'; };
+  fields.mode.onchange = () => {
+    dialog.querySelector('#am-extra').hidden = fields.mode.value === 'check';
+    const apiOnly = fields.mode.value === 'api';
+    for (const control of form.querySelectorAll('[name=website_url],[name=amount],[name=actions]')) {
+      control.closest('label').hidden = apiOnly && !apiActions.includes(control.value);
+    }
+    for (const item of form.querySelectorAll('#am-extra details')) {
+      item.hidden = apiOnly && !item.querySelector('[name=actions]');
+    }
+  };
   const port = chrome.runtime.connect({ name: 'ads-draft' });
   port.onMessage.addListener(reply => {
     if (reply.ready) {

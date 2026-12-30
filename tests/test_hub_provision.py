@@ -11,6 +11,7 @@ from client.hubstudio.api import EnvironmentDetails, HubError, LocalAPI
 
 MARKER = "a" * 32
 EMAIL = "operator@example.test"
+OTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
 PROXY = {
     "type": "Socks5",
     "host": "proxy.example.test",
@@ -29,6 +30,7 @@ class TestHub:
         self.writes = []
         self.groups = [{"tagCode": 4, "tagName": "Demo"}]
         self.team = "17"
+        self.account_team = ""
         self.log = []
         self.break_on = ""
         self.accept = True
@@ -51,6 +53,8 @@ class TestHub:
         elif endpoint == "account/list":
             assert body["accountName"] == EMAIL
             data = {"list": [self.account] if self.account else [], "total": int(bool(self.account))}
+            if self.account_team:
+                data["groupCode"] = self.account_team
         elif endpoint == "env/create":
             self.writes.append(body)
             if self.accept:
@@ -62,6 +66,8 @@ class TestHub:
             self.writes.append(body)
             if self.accept:
                 self.env["accounts"] = [{"platformName": "Gmail", "accountName": EMAIL}]
+                if self.account is None:
+                    self.account = {"otpSecret": "", **body}
             data = True
         else:
             pytest.fail("Unexpected endpoint " + endpoint)
@@ -128,7 +134,7 @@ def test_email_only_does_not_write_credentials(setup, tag):
     fake.after_create = {"tagName": tag}
     assert prepare(name="New profile", proxy={"type": "HTTP", "host": "192.0.2.1", "port": 8080}) == "42"
     assert progress[-1] == ("manual", "42")
-    assert "account/list" not in fake.log and len(fake.writes) == 1
+    assert "container/add-account" not in fake.log and len(fake.writes) == 1
     assert fake.env["containerName"] == "New profile"
     assert EnvironmentDetails.from_api(fake.env).remark == EMAIL
     assert "proxyPassword" not in fake.env
@@ -221,9 +227,9 @@ def test_inaccessible_group_fails_before_creation(setup):
 
 @pytest.mark.parametrize(
     "extra",
-    [{"otpSecret": "nonempty"}, {"otpSecret": None}, {}, {"otpSecret": "", "accountPassword": None}],
+    [{"otpSecret": "<hidden>"}, {"otpSecret": None}, {}, {"otpSecret": "", "accountPassword": None}],
 )
-def test_never_copies_enrolled_factors_or_overwrites_unknown_accounts(setup, extra):
+def test_never_overwrites_unknown_or_unreadable_accounts(setup, extra):
     fake, _, progress, prepare = setup
     fake.account = {
         "siteName": "Gmail",
@@ -251,3 +257,87 @@ def test_existing_gmail_keeps_display_name_and_fails_on_conflict(setup):
     assert not fake.writes and not progress
     assert prepare(password="test") == "42"
     assert fake.writes[-1]["name"] == "friendly" and "otpSecret" not in fake.writes[-1]
+
+
+def test_new_gmail_association_saves_otp_secret_with_hubstudio(setup):
+    fake, api, progress, prepare = setup
+    assert prepare(password="test", otp_secret=OTP_SECRET) == "42"
+    assert progress[-1] == ("ready", "42")
+    assert "otpSecret" not in fake.writes[0]
+    assert fake.writes[1]["otpSecret"] == OTP_SECRET
+    credentials = api.gmail_credentials("42", EMAIL, "17")
+    assert credentials.password == "test" and credentials.otp_secret == OTP_SECRET
+    assert OTP_SECRET not in repr(credentials) and OTP_SECRET not in repr(progress)
+
+
+def test_saved_otp_can_associate_without_reentering_credentials(setup):
+    fake, api, progress, prepare = setup
+    fake.account = {
+        "siteName": "Gmail",
+        "accountName": EMAIL,
+        "name": "friendly",
+        "accountPassword": "test",
+        "otpSecret": OTP_SECRET,
+    }
+    assert prepare() == "42"
+    assert progress[-1] == ("ready", "42")
+    assert fake.writes[-1]["otpSecret"] == OTP_SECRET
+    assert api.gmail_credentials("42", EMAIL, "17").otp_secret == OTP_SECRET
+
+
+def test_supplied_otp_does_not_replace_a_saved_secret(setup):
+    fake, _, _, prepare = setup
+    fake.account = {
+        "siteName": "Gmail",
+        "accountName": EMAIL,
+        "name": "friendly",
+        "accountPassword": "test",
+        "otpSecret": OTP_SECRET,
+    }
+    other_secret = "H" + OTP_SECRET[1:]
+    with pytest.raises(HubError, match="两步验证设置与任务不一致") as failure:
+        prepare(otp_secret=other_secret)
+    assert not fake.writes
+    assert OTP_SECRET not in str(failure.value) and other_secret not in str(failure.value)
+
+
+def test_supplied_otp_does_not_change_existing_shared_record(setup):
+    fake, api, _, prepare = setup
+    fake.account = {
+        "siteName": "Gmail",
+        "accountName": EMAIL,
+        "name": "friendly",
+        "accountPassword": "test",
+        "otpSecret": "",
+    }
+    assert prepare(otp_secret=OTP_SECRET) == "42"
+    assert "otpSecret" not in fake.writes[-1]
+    assert api.gmail_credentials("42", EMAIL, "17").otp_secret == ""
+
+
+def test_optional_lookup_preserves_team_validation_before_creation(setup):
+    fake, _, _, prepare = setup
+    fake.account_team = "18"
+    with pytest.raises(HubError, match="团队"):
+        prepare()
+    assert not fake.writes
+
+
+def test_gmail_credentials_require_one_matching_environment_account(setup):
+    fake, api, _, prepare = setup
+    assert prepare(password="test", otp_secret=OTP_SECRET) == "42"
+    account_reads = fake.log.count("account/list")
+    fake.env["accounts"].append({"platformName": "Gmail", "accountName": "other@example.test"})
+    assert api.gmail_credentials("42", EMAIL, "17") is None
+    assert fake.log.count("account/list") == account_reads
+    with pytest.raises(HubError, match="团队"):
+        api.gmail_credentials("42", EMAIL, "18")
+    assert fake.log.count("account/list") == account_reads
+
+
+def test_bound_gmail_otp_can_be_read_without_password(setup):
+    fake, api, _, prepare = setup
+    assert prepare(password="test", otp_secret=OTP_SECRET) == "42"
+    fake.account["accountPassword"] = None
+    credentials = api.gmail_credentials("42", EMAIL, "17")
+    assert not credentials.password and credentials.otp_secret == OTP_SECRET

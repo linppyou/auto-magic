@@ -1,0 +1,22 @@
+<!doctype html><html lang="en">
+<meta charset="utf-8">
+<title>Simulated project creation</title>
+<header><button aria-label="Google Account: Local Member (member@example.test)">Local Member</button></header>
+<main>
+<h1>New Project</h1>
+<input id="mock-name-input" value="My Project">
+<input id="mock-locked-org-picker" value="No organization" readonly>
+<p id="identifier"></p>
+<button id="submit">Create</button>
+</main>
+<script>
+const field = document.querySelector('#mock-name-input');
+field.addEventListener('input', () => {
+  document.querySelector('#identifier').textContent = 'Project ID: ' + field.value + '.';
+});
+document.querySelector('#submit').onclick = () => {
+  const created = JSON.parse(localStorage.getItem('fixture-projects') || '[]');
+  created.push(field.value);
+  localStorage.setItem('fixture-projects', JSON.stringify(created));
+};
+</script></html>

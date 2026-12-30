@@ -34,6 +34,12 @@
 - `POST /admin/workflows/ads-onboarding/{version}/activate` 通过 `expected_revision` 核对变更，支持回退。修订号冲突返回 409，客户端需重新核对。
 - 设备令牌通过 `GET /workflows/catalog` 获取身份、角色、修订号和默认版本。支持新版画布的客户端发送 `schema_version=2`。旧客户端在新版画布激活后获取最近激活的兼容版本。心跳返回 `workflow_revision`。通过 `GET /workflows/ads-onboarding/{version}` 按任务绑定版本取回定义，客户端校验摘要和节点后使用。
 
+## Automa 插件版本
+
+- `GET /admin/plugins/automa/releases` 使用管理员网页会话分页查询插件版本。`POST` 同一路径使用管理员会话和 CSRF 令牌，提交 `package`（ZIP）、`metadata`（签名 JSON 文件）和 `changelog`（1–4000 字符）。签名和压缩包校验通过后立即发布。再次提交同一签名文件和说明可返回原发布结果。不同发布必须递增插件版本号和签名修订号。
+- `GET /plugins/automa/check` 使用设备令牌，查询参数为 `client_version`（当前运行的客户端版本）和 `protocol`（Automa 桥接协议版本）。返回 `{metadata,changelog}`，两个字段在没有兼容发布时均为 `null`。`GET /plugins/automa/packages/{artifact_id}` 使用相同查询参数和鉴权下载兼容发布的 ZIP。下载用 `metadata` 中经签名的文件名确定。
+- 插件签名目标为 `automa-<version>.zip`，自定义字段为 `{plugin,version,revision,protocol,min_client,max_client}`。`plugin` 为 `automa`，`revision` 为独立递增的签名修订号，`min_client` 和 `max_client` 为含边界的兼容范围，`max_client` 可以为 `null`。桥接协议不同的插件不匹配。ZIP 上限 32 MiB，元数据上限 512 KiB。服务端和客户端使用预先配置的公开信任根验证签名。下载和安装要求元数据有效，已安装插件可在元数据有效期结束后继续使用，仍须通过签名、包校验和信任根有效期检查。
+
 ## 任务监控
 
 设备通过心跳发送 runtime，字段与校验见 [Runtime](tasks.py)。cpu_percent 为整机 CPU 使用率整数百分比，available_mb 为可用内存，两者无法采集时可为 null。max_concurrency 为用户设定的 1–32 并发上限，running、queued 分别为正在执行和排队的任务数。blocked_reason 取 cpu、memory、unavailable 或 null。
@@ -44,6 +50,8 @@
 
 `POST /ingest/task-events` 使用设备令牌，发送 `{device_id,events}`，每批 1–100 条。一次请求原子写入，成功返回 `{accepted: 条数}`，包含内容一致的重发条目。网络异常可重送原批。参数非法返回 422，设备 ID 不符返回 403，任务归属、固定字段、同序号内容或终态冲突返回 409 并审计。整批失败时不确认任何条目。上报任务不更新设备心跳。
 
+新旧客户端并存时，先升级 API 和网页。对旧总控的 HTTP 422，客户端将含 API 新步骤或状态的执行记录留在本机，单独补报其余兼容记录。下一轮重试原始事件，不改写已获批、拒绝或等待状态。上报内容不包含表单、CID、项目 ID、凭据和付款金额。
+
 每条事件字段见 [TaskEvent](tasks.py)，未列入协议的字段会被拒绝。服务端不接收原始表单、浏览器环境 ID、调试地址或自由文本日志。
 
 | 字段 | 含义 |
@@ -51,8 +59,8 @@
 | run_id、batch_id | 32 位小写十六进制任务编号和批次编号。run_id 唯一且绑定最初上报设备 |
 | row_number、workflow_id、version | 表格任务序号，从 1 开始。registration 和 grouped 预览为 1.0.0。ads-onboarding 使用已发布的三段式版本，管理员草稿调试标为 0.0.0。同一次执行的批次、行号、工作流和版本固定 |
 | sequence、occurred_at | 单任务从 1 递增的事件序号，客户端带时区的发生时间。按序号确定先后，迟到事件可补齐历史 |
-| step | queue、resources、prepare、authorize、open、connect、execute、verify、close、finish |
-| status | 过程为 queued 或 running。finish 为唯一最高序号，可回传 previewed、failed、unknown 或 cancelled。Ads 任务另有 completed、paused、reviewing、verified、rejected、supplement，详见 [tasks.py](tasks.py) |
+| step | queue、resources、prepare、authorize、open、connect、execute、verify、close、finish。Ads 专用步骤为 ads_target、ads_business、ads_settings、ads_billing、ads_verification、ads_review、ads_api |
+| status | 过程为 queued 或 running。finish 为唯一最高序号，可回传 previewed、failed、unknown 或 cancelled。Ads 任务另有 completed、paused、reviewing、verified、rejected、supplement 和 api_disabled、api_test、api_pending、api_approved、api_denied，详见 [tasks.py](tasks.py) |
 | error_code、failed_step、needs_check | 终态可附固定错误码、故障步骤和环境待检查标记，默认 null、null、false。环境未能释放可与预览核对成功同时出现 |
 
 ### 网页只读查询

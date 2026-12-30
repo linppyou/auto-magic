@@ -32,6 +32,10 @@ def self_test(data_dir: Path) -> int:
             from client.workflows.bundle import checked_bytes
 
             checked_bytes()
+            if sys.platform == "win32":
+                from client.ads_license_ocr import check_windows_ocr
+
+                check_windows_ocr()
         storage.self_test(data_dir)
         events = data_dir / "updates" / "state.db"
         if events.exists():

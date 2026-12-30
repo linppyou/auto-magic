@@ -1,0 +1,26 @@
+{
+  "manual": [
+    {"text": "Advertiser verification", "button": "Start task for SSN"},
+    {"text": "Advertiser verification", "button": "Start task: Confirm your Social Security number"},
+    {"text": "Advertiser verification", "button": "Start task for identity verification"},
+    {"text": "Advertiser verification", "button": "Start task: Upload documents"},
+    {"text": "广告客户验证", "button": "开始任务：核对本人身份"},
+    {"text": "Identity documents", "file": true},
+    {"text": "Enter your SSN", "field": "Last 4 digits of your SSN"},
+    {"text": "Advertiser verification", "field": "Social Security number"},
+    {"text": "Verify your identity", "field": "Street address"},
+    {"text": "核对个人资料", "field": "出生日期"},
+    {"text": "Advertiser verification", "button": "Start verification"}
+  ],
+  "frames": [
+    "https://pay.google.com/gp/w/identityverification",
+    "https://payments.google.com/gp/w/u/20/identityverification/?request=test#fragment"
+  ],
+  "invalidFrames": [
+    "http://pay.google.com/gp/w/identityverification",
+    "https://pay.google.com.invalid/gp/w/identityverification",
+    "https://test@payments.google.com/gp/w/identityverification",
+    "https://payments.google.com/gp/w/u/not-a-number/identityverification",
+    "https://payments.google.com/gp/w/identityverification/other"
+  ]
+}

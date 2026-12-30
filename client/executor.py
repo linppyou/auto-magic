@@ -137,9 +137,14 @@ def ads_main() -> int:
     action.add_argument("--ads-template", metavar="FILE", type=Path, help="保存空白 Excel 模板")
     parser.add_argument("--environment", help="管理员调试环境 ID")
     parser.add_argument("--ads-supplement", type=Path, help="接续时重新提供完整的任务文件")
+    parser.add_argument(
+        "--continue-api", action="store_true", help="查询通过后执行原任务已授权的 API 计划"
+    )
     args = parser.parse_args()
     if args.ads_supplement and not args.ads_resume:
         parser.error("请配合 --ads-resume 使用补充资料。")
+    if args.continue_api and (not args.ads_resume or args.ads_supplement):
+        parser.error("--continue-api 仅用于 --ads-resume 继续已保存的 API 计划。")
     root = storage.client_dir()
     try:
         if args.ads_template:
@@ -159,7 +164,14 @@ def ads_main() -> int:
                 ads.open_editor(root, args.environment, ready=lambda msg: print(msg, flush=True))
                 return 0
             if args.ads_resume:
-                results = [ads.resume(root, args.ads_resume, supplement=args.ads_supplement)]
+                results = [
+                    ads.resume(
+                        root,
+                        args.ads_resume,
+                        supplement=args.ads_supplement,
+                        continue_api=args.continue_api,
+                    )
+                ]
             else:
                 tasks = (
                     parse_json_tasks(sys.stdin.read(24 * 1024 * 1024 + 1))
@@ -175,7 +187,19 @@ def ads_main() -> int:
             if not args.ads_resume and len(results) < len(tasks):
                 raise ClientError("已有环境需要保留现场，部分后续任务尚未执行。")
             return int(
-                any(row["status"] not in {"completed", "verified", "reviewing"} for row in results)
+                any(
+                    row["status"]
+                    not in {
+                        "completed",
+                        "verified",
+                        "reviewing",
+                        "api_approved",
+                        "api_pending",
+                        "api_test",
+                        "api_disabled",
+                    }
+                    for row in results
+                )
             )
     except ClientError as exc:
         print(str(exc), file=sys.stderr)

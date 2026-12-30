@@ -116,12 +116,12 @@ tbody tr:hover { background: #fafbff }
 .date { color: #58647a; font-variant-numeric: tabular-nums; font-size: 13px }
 .pill { white-space: nowrap; padding: 4px 9px; border-radius: 6px; font-size: 12px; font-weight: 550; gap: 6px; color: #586981; background: #f0f3f7 }
 .dot { display: inline-block; width: 7px; height: 7px; background: #a0adc0; border-radius: 50% }
-.pill.ONLINE, .pill.ACTIVE, .pill.previewed, .pill.completed, .pill.verified { color: #05705c; background: #e4f7f0 }
+.pill.ONLINE, .pill.ACTIVE, .pill.previewed, .pill.completed, .pill.verified, .pill.api_approved { color: #05705c; background: #e4f7f0 }
 .pill.ONLINE .dot, .dot.ONLINE { background: #14ac82 }
-.pill.OFFLINE, .pill.unknown, .pill.stalled, .pill.paused, .pill.supplement { color: #a25012; background: #fff4e4 }
+.pill.OFFLINE, .pill.unknown, .pill.stalled, .pill.paused, .pill.supplement, .pill.api_disabled, .pill.api_test { color: #a25012; background: #fff4e4 }
 .pill.OFFLINE .dot, .dot.OFFLINE { background: #f09234 }
-.pill.DRAFT, .pill.running, .pill.reviewing { color: #3357c5; background: #eef3ff }
-.pill.failed, .pill.rejected { color: #b22d38; background: #fff0ef }
+.pill.DRAFT, .pill.running, .pill.reviewing, .pill.api_pending { color: #3357c5; background: #eef3ff }
+.pill.failed, .pill.rejected, .pill.api_denied { color: #b22d38; background: #fff0ef }
 .FAILED { color: #b22d38 }
 .SUCCEEDED, .validated { color: #05705c }
 .ROLLED_BACK, .WAITING_IDLE { color: #a25012 }

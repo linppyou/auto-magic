@@ -1,6 +1,6 @@
 # Auto Magic 服务端
 
-服务端提供账号管理、网页和客户端登录、设备登记与资源监控、任务记录和步骤查询、签名软件包发布与下载、更新结果查询。[HTTP 协议](../contracts/README.md)约定字段与响应。当前支持一个团队，可监控 Windows x64 和 macOS arm64 / x64 客户端。软件发布仅面向 Windows x64，采用 `stable` 全量发布。Hubstudio 的连接、环境信息和启停均留在本机。
+服务端提供账号管理、网页和客户端登录、设备登记与资源监控、任务记录和步骤查询、签名软件包发布与下载、更新结果查询。[HTTP 协议](../contracts/README.md)约定字段与响应。当前支持一个团队，可监控 Windows x64 和 macOS arm64 / x64 客户端。Windows x64 客户端安装包采用 `stable` 全量发布。Automa 插件包可供兼容的 Windows 和 macOS 客户端更新。HubStudio 的连接、环境信息和启停均留在本机。
 
 ## 本地启动
 
@@ -26,7 +26,7 @@ uv run --extra server uvicorn server.main:app --host 127.0.0.1 --port 8000
 
 ## 设备和任务监控
 
-升级时先备份数据库，执行上面的迁移命令至 `0005`，再启动新版 API 和客户端。迁移 `0003` 增加任务摘要和步骤表，`0004` 增加工作流版本表和默认版本指针，`0005` 增加账号删除标记。管理员通过「工作流」发布和回退，客户端通过心跳获取目录修订号。详见[工作流目录协议](../contracts/README.md#google-ads-工作流目录)。
+升级时先备份数据库，执行上面的迁移命令至 `0006`，再启动新版 API 和客户端。迁移 `0006` 增加独立的签名插件版本表。管理员通过「工作流」发布和回退画布，客户端通过心跳获取目录修订号。详见[工作流目录协议](../contracts/README.md#google-ads-工作流目录)。
 
 1. 在「设备列表」查看最近心跳、执行数、排队数、并发上限、CPU 使用率和可用内存。资源不足时会显示等待原因，已有任务可能仍在运行。超过 45 秒无心跳、退出或换号后，旧会话的运行快照不再作为当前状态展示。
 2. 在「任务记录」按设备、成员、批次或任务编号查找。查看步骤可追溯每次进度、执行失败位置、结果待核实和环境释放异常。预览已核对只说明客户端核对了测试表单。服务端不下发操作，不接收表单值和浏览器环境 ID。
@@ -39,7 +39,7 @@ uv run --extra server uvicorn server.main:app --host 127.0.0.1 --port 8000
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `AM_DATABASE_URL` | 数据目录中的 SQLite | 正式环境使用 PostgreSQL，例如 `postgresql+psycopg://user:password@host:5432/auto_magic` |
-| `AM_DATA_DIR` | `deploy/data` | 需持久化。校验通过的包存放在 `packages/`，按 SHA-256 命名 |
+| `AM_DATA_DIR` | `deploy/data` | 需持久化。桌面安装包和插件包分别存放在 `packages/` 与 `plugin-packages/`，均按 SHA-256 命名 |
 | `AM_TRUSTED_ROOT` | 数据目录中的 `root.json` | 来自受控签名环境的公开 TUF 信任根，需与首装客户端一致 |
 | `AM_MAX_PACKAGE_BYTES` | `1073741824` | 服务端 ZIP 上传上限，签名协议最多支持 1 GiB。元数据上限 512 KiB |
 
@@ -48,6 +48,8 @@ uv run --extra server uvicorn server.main:app --host 127.0.0.1 --port 8000
 发布时使用[离线构建工具](../deploy/release.py)输出的完整 ZIP 和 JSON 元数据。将公开的 `root.json` 部署到服务端和首装程序。缺少信任根时仍能进行设备登录和心跳测试，上传和发布会被拒绝。
 
 管理员登录后在版本管理中上传、预览和确认。服务端在上传与发布时分别校验签名、有效期和整个包。相同版本或签名修订号不能重复使用。发布时两个值都须高于当前基线。设备范围、连接状态或草稿说明变化后，旧预览可能返回 409，此时重新预览。网络中断后重试同一发布请求应复用原幂等键。更新接口只向适用设备提供当前发布的签名元数据和软件包。签名元数据过期会阻止后续更新，请在到期前发布新版本。
+
+Automa 插件使用同一公开信任根独立发布。向同源网关开放插件发布接口时，允许最多 33 MiB 请求体并透传 `Content-Length`。服务端选择客户端版本和桥接协议均兼容的最新插件。独立更新的[签名和发布步骤](../deploy/README.md#独立发布-automa-插件)包含构建命令和上传字段。
 
 ## Windows 首装下载
 
@@ -59,7 +61,7 @@ uv run --extra server uvicorn server.main:app --host 127.0.0.1 --port 8000
 ## 验证
 
 ```sh
-uv run --extra server python -m pytest -q tests/test_server*.py
+uv run --extra server python -m pytest -q tests/test_server*.py tests/test_plugin_releases.py
 ```
 
 默认使用隔离的 SQLite 测试库。设置 `AM_TEST_POSTGRES` 为独立 PostgreSQL 测试库的 SQLAlchemy 地址后，HTTP 测试会为每项用例创建并清理独立 schema。CLI 用例固定使用临时 SQLite。测试覆盖创建成员权限、设备归属冲突、令牌轮换和退出、旧设备兼容、45 秒在线边界、成员隔离、CSRF、签名校验、重复发布、升级结果乱序与冲突审计。

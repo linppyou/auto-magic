@@ -25,8 +25,8 @@
         "type": "BlockBasic",
         "label": "trigger",
         "position": {
-          "x": 50,
-          "y": 150
+          "x": 56,
+          "y": 186
         },
         "data": {
           "description": "手动开始",
@@ -40,11 +40,11 @@
         "type": "BlockBasic",
         "label": "ads-target",
         "position": {
-          "x": 295,
-          "y": 150
+          "x": 318,
+          "y": 186
         },
         "data": {
-          "description": "核对目标与任务模式"
+          "description": "环境与身份"
         }
       },
       {
@@ -52,11 +52,11 @@
         "type": "BlockBasic",
         "label": "ads-business",
         "position": {
-          "x": 540,
-          "y": 150
+          "x": 580,
+          "y": 186
         },
         "data": {
-          "description": "填写网站与跳过广告系列"
+          "description": "跳过广告"
         }
       },
       {
@@ -64,11 +64,11 @@
         "type": "BlockBasic",
         "label": "ads-settings",
         "position": {
-          "x": 785,
-          "y": 150
+          "x": 842,
+          "y": 186
         },
         "data": {
-          "description": "核对国家、时区和货币"
+          "description": "地区与币种"
         }
       },
       {
@@ -76,11 +76,11 @@
         "type": "BlockBasic",
         "label": "ads-billing",
         "position": {
-          "x": 1030,
-          "y": 150
+          "x": 187,
+          "y": 502
         },
         "data": {
-          "description": "设置付款资料与账单"
+          "description": "付款资料与条款"
         }
       },
       {
@@ -88,11 +88,11 @@
         "type": "BlockBasic",
         "label": "ads-verification",
         "position": {
-          "x": 1275,
-          "y": 150
+          "x": 449,
+          "y": 502
         },
         "data": {
-          "description": "处理标签与广告客户验证"
+          "description": "验证与一次性付款"
         }
       },
       {
@@ -100,11 +100,11 @@
         "type": "BlockBasic",
         "label": "ads-review",
         "position": {
-          "x": 1520,
-          "y": 150
+          "x": 711,
+          "y": 502
         },
         "data": {
-          "description": "查询审核结果",
+          "description": "回查审核结果",
           "intervalSeconds": 15
         }
       }
@@ -153,7 +153,7 @@
         "targetHandle": "ads-review-input-1"
       }
     ],
-    "zoom": 0.7,
+    "zoom": 0.75,
     "x": 0,
     "y": 0
   }

@@ -439,10 +439,6 @@ class EnvironmentPicker(Choice):
         self.popup.hide()
         super().hidePopup()
 
-    def wheelEvent(self, event):
-        # Scrolling a long task form must not change the selected account.
-        event.ignore()
-
     def keyPressEvent(self, event):
         if event.matches(QKeySequence.StandardKey.Paste):
             self.showPopup()

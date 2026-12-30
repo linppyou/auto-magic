@@ -4,7 +4,7 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from threading import Barrier, Event
 from types import SimpleNamespace
 
@@ -35,6 +35,10 @@ def answer(payload):
             + inputs["display_name"],
         },
     }
+
+
+def bundled_plugin(root):
+    return SimpleNamespace(path=root, digest=bundle.DIGEST, version_name=bundle.RUNTIME_VERSION)
 
 
 @pytest.mark.parametrize(
@@ -87,12 +91,12 @@ def hub(tmp_path, monkeypatch):
         finally:
             on_close()
 
-    def dispatch(port, payload, guard, *, on_send):
+    def dispatch(port, payload, guard, *, on_send, version_name):
         on_send()
         return answer(payload)
 
     monkeypatch.setattr(hub, "preview_session", preview)
-    monkeypatch.setattr(bundle, "prepare", lambda root: root)
+    monkeypatch.setattr(bundle, "active", bundled_plugin)
     monkeypatch.setattr(transport, "dispatch", dispatch)
     return hub
 
@@ -104,7 +108,7 @@ def test_history_no_values_or_raw_url_and_no_replay(hub, monkeypatch):
         assert result.outcome == "previewed" and result.fields == answer(job.payload())["fields"]
         assert job.display_name not in repr(result) and job.business_key not in repr(job)
 
-    def disconnected(*args, on_send):
+    def disconnected(*args, on_send, version_name):
         on_send()
         raise OSError("private browser connection")
 
@@ -135,7 +139,7 @@ def test_cleanup_failure_preserves_verified_preview(hub, monkeypatch):
     assert (result.failed_step, result.error_code) == ("close", "CLEANUP")
     assert workflows.history(hub.data_dir)[0]["needs_check"] == 1
 
-    def mismatch(port, payload, guard, *, on_send):
+    def mismatch(port, payload, guard, *, on_send, version_name):
         on_send()
         return {**answer(payload), "run_id": "other"}
 
@@ -155,6 +159,43 @@ def test_single_execution_refuses_replay_and_emits_ordered_steps(hub):
     with pytest.raises(ClientError, match="重复执行"):
         workflows.execute(hub, job)
     assert len(workflows.history(hub.data_dir)) == 1
+
+
+def test_preview_uses_one_plugin_snapshot_for_launch_transport_and_history(hub, monkeypatch):
+    root = hub.data_dir
+    original = SimpleNamespace(
+        path=root / "original", digest="a" * 64, version_name="1.29.12 / Auto Magic 0.3.18"
+    )
+    updated = SimpleNamespace(
+        path=root / "updated", digest="b" * 64, version_name="1.30.0 / Auto Magic 0.3.19"
+    )
+    current = original
+    job = request()
+
+    @contextmanager
+    def preview(code, extension, *, before_open, on_open, on_close, expected_team=None):
+        nonlocal current
+        assert extension == original.path
+        with closing(storage._read(root)) as db:
+            row = db.execute(
+                "SELECT package_digest FROM workflow_runs WHERE run_id=?", (job.run_id,)
+            ).fetchone()
+        assert row["package_digest"] == original.digest
+        current = updated
+        assert before_open()
+        on_open()
+        yield 41321
+        on_close()
+
+    def dispatch(port, payload, guard, *, on_send, version_name):
+        assert current is updated and version_name == original.version_name
+        on_send()
+        return answer(payload)
+
+    monkeypatch.setattr(bundle, "active", lambda _: current)
+    monkeypatch.setattr(hub, "preview_session", preview)
+    monkeypatch.setattr(transport, "dispatch", dispatch)
+    assert workflows.execute(hub, job).outcome == "previewed"
 
 
 @pytest.mark.parametrize("cancelled", [True, False])
@@ -180,7 +221,7 @@ def test_resource_stop_records_correct_outcome_without_open(hub, cancelled):
     ],
 )
 def test_dispatch_errors_keep_failed_step_after_release(hub, monkeypatch, status, outcome, step, error):
-    def dispatch(port, payload, guard, *, on_send):
+    def dispatch(port, payload, guard, *, on_send, version_name):
         if status is None:
             raise ClientError("未找到插件")
         on_send()
@@ -234,7 +275,7 @@ def test_workers_run_distinct_environments_together_with_shared_ownership_checks
             data = {"containerCode": code}
         return httpx.Response(200, json={"code": 0, "data": data})
 
-    def dispatch(port, payload, guard, *, on_send):
+    def dispatch(port, payload, guard, *, on_send, version_name):
         guard()
         on_send()
         rendezvous.wait()
@@ -256,7 +297,7 @@ def test_workers_run_distinct_environments_together_with_shared_ownership_checks
         lambda pid, marker: 123.0 if markers.get(str(pid)) == marker else None,
     )
     monkeypatch.setattr(hubstudio, "local_listener", lambda port, hold: port + 800000)
-    monkeypatch.setattr(bundle, "prepare", lambda root: root)
+    monkeypatch.setattr(bundle, "active", bundled_plugin)
     monkeypatch.setattr(transport, "dispatch", dispatch)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda job: workflows.execute(hub, job), jobs))
@@ -307,16 +348,18 @@ def test_worker_must_match_and_cannot_redirect():
 def test_cold_worker_checks_readiness_without_dispatch_or_version_fallback(monkeypatch):
     replies = iter([{"value": False}, {"objectId": "ready"}, {"value": "mismatch"}])
     probes = []
+    version_name = "1.30.0 / Auto Magic 0.3.19"
 
     def probe(ws, seq, method, params, timeout):
         assert method == "Runtime.evaluate" and timeout <= 5
+        assert json.dumps(version_name) in params["expression"]
         probes.append(seq)
         return next(replies)
 
     monkeypatch.setattr(transport, "_request", probe)
-    assert transport._ready(None) == (3, "ready")
+    assert transport._ready(None, version_name) == (3, "ready")
     with pytest.raises(ClientError, match="版本"):
-        transport._ready(None)
+        transport._ready(None, version_name)
     assert probes == [1, 2, 1]
 
 
@@ -365,7 +408,7 @@ def test_controls_recheck_selection_and_serialize(hub, monkeypatch):
     release = Event()
     received = []
 
-    def block(port, payload, guard, *, on_send):
+    def block(port, payload, guard, *, on_send, version_name):
         on_send()
         received.append(payload)
         assert release.wait(3)

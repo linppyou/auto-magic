@@ -773,6 +773,23 @@ def report(http, device, *events):
     return http.post(TASK_REPORT, headers=headers, json={"device_id": device_id, "events": events})
 
 
+def test_ads_api_mixed_reports_and_outcome_filters(system):
+    http = system[0]
+    sender = device_login(system)
+    login(http, "alice")
+    states = ("api_disabled", "api_test", "api_pending", "api_approved", "api_denied")
+    for status in states:
+        start = task_event(workflow_id="ads-onboarding", step="ads_api", status="running")
+        result = dict(start, sequence=2, step="finish", status=status)
+        ordinary = task_event(workflow_id="ads-onboarding", step="ads_review", status="running")
+        assert report(http, sender, ordinary, start, result).json() == {"accepted": 3}
+        items = http.get(TASKS, params={"status": status}).raise_for_status().json()["items"]
+        assert [row["run_id"] for row in items] == [start["run_id"]]
+        events = http.get(TASKS + "/" + start["run_id"]).raise_for_status().json()["events"]
+        assert [(e["step"], e["status"]) for e in events] == [("ads_api", "running"), ("finish", status)]
+        assert report(http, sender, task_event(step="finish", status=status)).status_code == 422
+
+
 def test_deleting_member_preserves_task_history_and_allows_installation_to_switch(system):
     http, engine, *_ = system
     username = "研发/测试?组#一"

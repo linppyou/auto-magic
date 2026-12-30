@@ -29,6 +29,32 @@ PYTHON_URL = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd
 PYTHON_HASH = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
 NSIS_HASH = "fb902fdc6f21f2d0dee4f78d6a1350263901624217ed2ae591b94d107e665a38"
 QT_LIBS = {"QtCore", "QtWidgets", "QtSvg", "QtGui"}
+# OCR's wheels add these packages to the desktop runtime. The independent
+# launcher/updater keeps the pre-OCR networking dependencies (including urllib3).
+OCR_WHEEL_PREFIXES = (
+    "_yaml",
+    "charset_normalizer",
+    "colorama",
+    "colorlog",
+    "cv2",
+    "flatbuffers",
+    "google",
+    "numpy",
+    "omegaconf",
+    "onnxruntime",
+    "opencv_python_headless",
+    "packaging",
+    "pil",
+    "protobuf",
+    "pyclipper",
+    "pyyaml",
+    "rapidocr",
+    "requests",
+    "shapely",
+    "six",
+    "tqdm",
+    "yaml",
+)
 QT_FILES = {name + ".pyd" for name in QT_LIBS} | {name.replace("Qt", "Qt6") + ".dll" for name in QT_LIBS}
 QT_FILES.update(
     {
@@ -39,6 +65,7 @@ QT_FILES.update(
         "plugins/platforms/qwindows.dll",
         "plugins/platforms/qoffscreen.dll",
         "plugins/imageformats/qico.dll",
+        "plugins/imageformats/qjpeg.dll",
         "plugins/imageformats/qsvg.dll",
         "plugins/iconengines/qsvgicon.dll",
         "translations/qtbase_zh_CN.qm",
@@ -182,8 +209,20 @@ def runtime(path: Path, version: str, *, gui: bool):
         directory = rel.parts[0]
         if directory in ("bin", ".lock") or "__pycache__" in rel.parts:
             continue
-        if not gui and directory.startswith(
-            ("pyside6_", "shiboken6", "PySide6", "websocket", "openpyxl", "et_xmlfile", "defusedxml")
+        if not gui and (
+            directory.lower().startswith(OCR_WHEEL_PREFIXES)
+            or directory.startswith(
+                (
+                    "pyside6_",
+                    "shiboken6",
+                    "PySide6",
+                    "websocket",
+                    "openpyxl",
+                    "et_xmlfile",
+                    "defusedxml",
+                    "zxing",
+                )
+            )
         ):
             continue
         if directory == "PySide6" and rel.relative_to("PySide6").as_posix() not in QT_FILES:
@@ -250,12 +289,26 @@ def check_runtime(path: Path, gui: bool):
         required += [
             "packages/PySide6/plugins/platforms/qwindows.dll",
             "packages/PySide6/plugins/platforms/qoffscreen.dll",
+            "packages/PySide6/plugins/imageformats/qjpeg.dll",
             "packages/PySide6/QtWidgets.pyd",
             "client/branding.py",
             "client/ui/controls.py",
             "client/ui/theme.py",
             "client/ui/environments.py",
             "client/ui/ads.py",
+            "client/ads.py",
+            "client/ads_api.py",
+            "client/ads_inputs.py",
+            "client/ads_license.py",
+            "client/ads_license_barcode.py",
+            "client/ads_license_front.py",
+            "client/ads_license_ocr.py",
+            "client/ads_state.py",
+            "client/ads_flow.py",
+            "client/ads_browser.py",
+            "client/ads_log.py",
+            "client/google_login.py",
+            "client/google_otp.py",
             "client/ui/views.py",
             "client/ui/workflow.py",
             "client/ui/tasks.py",
@@ -265,6 +318,9 @@ def check_runtime(path: Path, gui: bool):
             "client/tasks/resources.py",
             "client/tasks/sheets.py",
             "client/workflows/transport.py",
+            "client/workflows/plugin_update.py",
+            "contracts/plugin_manifest.py",
+            "contracts/plugin_release.py",
             "client/workflows/" + bundle.PACKAGE,
             # Loaded on demand, so a normal install self-test alone would miss these.
             "packages/openpyxl/reader/excel.py",
@@ -273,6 +329,18 @@ def check_runtime(path: Path, gui: bool):
             "packages/defusedxml/ElementTree.py",
             "packages/websocket/__init__.py",
             "packages/win32ctypes/pywin32/win32cred.py",
+            "packages/zxingcpp/zxingcpp.pyd",
+            "packages/rapidocr/config.yaml",
+            "packages/rapidocr/default_models.yaml",
+            "packages/rapidocr/models/PP-OCRv6_det_small.onnx",
+            "packages/rapidocr/models/PP-OCRv6_rec_small.onnx",
+            "packages/rapidocr/models/ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+            "packages/rapidocr-3.10.1.dist-info/licenses/LICENSE",
+            "packages/rapidocr-3.10.1.dist-info/licenses/MODEL_LICENSES.md",
+            "packages/onnxruntime/capi/onnxruntime.dll",
+            "packages/onnxruntime/capi/onnxruntime_pybind11_state.pyd",
+            "packages/onnxruntime/capi/onnxruntime_providers_shared.dll",
+            "packages/cv2/cv2.pyd",
         ]
     else:
         required += ["AutoMagic.exe", "Updater.exe"]
@@ -321,6 +389,9 @@ def check_runtime(path: Path, gui: bool):
         "libcrypto",
         "libffi",
         "sqlite",
+        "onnxruntime",
+        "geos",
+        "scipy_openblas",
     )
     missing = {name for name in imports - libraries if name.startswith(must_bundle)}
     if missing:

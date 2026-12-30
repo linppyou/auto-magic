@@ -1,8 +1,8 @@
 # 在 macOS 或 Linux 上制作 Windows x64 安装包
 
-构建桌面客户端时，先将[桌面版固定插件](../automa/README.md#桌面接入)放入 `dist/automa/auto-magic-preview-0.3.2.zip`。打包时校验预览 ZIP 的受信摘要，安装自检也会检查随包插件。
+构建桌面客户端时，先将[桌面版固定插件](../automa/README.md#桌面接入)放入 `dist/automa/auto-magic-preview-0.3.18.zip`。打包时校验预览 ZIP 的受信摘要，安装自检也会检查随包插件。
 
-这条构建路径为已配置的服务地址制作首装包。运行时包含 [CPython 3.12.10 官方 Windows x64 嵌入包](https://www.python.org/downloads/release/python-31210/)、Windows 版 Qt Essentials 和项目锁文件中客户端所需的 wheel。用户无需额外安装 Python。原有 [Windows 原生构建](../windows.py) 保留。
+这条构建路径为已配置的服务地址制作首装包。运行时包含 [CPython 3.12.10 官方 Windows x64 嵌入包](https://www.python.org/downloads/release/python-31210/)、Windows 版 Qt Essentials 和项目锁文件中客户端所需的 wheel。用户无需额外安装 Python。桌面程序一并携带驾照正面识别所需的离线 OCR 引擎和模型。原有 [Windows 原生构建](../windows.py) 保留。
 
 ## 构建
 
@@ -56,7 +56,7 @@ if ($probe.ExitCode -ne 0) { throw "客户端自检失败，退出码 $($probe.E
 Start-Process -FilePath (Join-Path $folder 'AutoMagic.exe')
 ```
 
-`--install-test` 检查 Windows 凭据后端是否可加载，创建临时数据目录并运行离线自检。它不会登录、访问服务、写入用户凭据或连接 Hubstudio。独立更新器使用 `--self-test` 对现有数据执行只读验证。1.0.3 起此检查强制使用离屏 Qt 平台，实际启动仍使用 Windows 原生平台。后续仍需在真实 Windows 电脑上检查设备登录、心跳、Hubstudio 授权环境、升级成功和自检失败恢复。
+`--install-test` 检查 Windows 凭据后端是否可加载，创建临时数据目录并运行离线自检。自检也会初始化随包交付的 OCR 模型。它不会登录、访问服务、写入用户凭据或连接 Hubstudio。独立更新器使用 `--self-test` 对现有数据执行只读验证。1.0.3 起此检查强制使用离屏 Qt 平台，实际启动仍使用 Windows 原生平台。后续仍需在真实 Windows 电脑上检查设备登录、心跳、Hubstudio 授权环境、升级成功和自检失败恢复。
 
 
 ### 登录状态回归验收
@@ -85,4 +85,8 @@ uv run --no-sync python -m deploy.cross.preview
 
 ### 批量任务独立试用包
 
-桌面端构建前需备好 [受信的 0.3.2 扩展](../../client/README.md#运行工作流)。在仓库根目录运行 `.venv/bin/python -m deploy.cross.preview --batch`，生成 `dist/automa/AutoMagic-Batch-Windows-x64.zip` 和同名校验文件。此版本包含 Excel / CSV 导入和本机步骤记录。解压后运行 `Start.cmd`，数据目录为 `%LOCALAPPDATA%\AutoMagic-BatchPreview`，与正式客户端、原工作流试用包隔离。需要查看任务总控时，先升级服务器到迁移 0004，再在「连接设置」登录。此包仅供内部验证，未签名，不可用于正式发布。
+桌面端构建前需备好 [受信的 0.3.18 扩展](../../client/README.md#运行工作流)。在仓库根目录运行 `.venv/bin/python -m deploy.cross.preview --batch`，生成 `dist/automa/AutoMagic-Batch-Windows-x64.zip` 和同名校验文件。此版本包含 Excel / CSV 导入和本机步骤记录。解压后运行 `Start.cmd`，数据目录为 `%LOCALAPPDATA%\AutoMagic-BatchPreview`，与正式客户端、原工作流试用包隔离。需要查看任务总控时，先升级服务器到迁移 0006，再在「连接设置」登录。此包仅供内部验证，未签名，不可用于正式发布。
+
+### Ads 独立试用包
+
+运行 `.venv/bin/python -m deploy.cross.preview --ads` 生成 `dist/automa/AutoMagic-Ads-Windows-x64.zip` 和同名校验文件。完整解压后运行 `Start.cmd`，单独使用 `%LOCALAPPDATA%\AutoMagic-AdsPreview`。执行 `app\AutoMagicApp.exe --install-test` 可离屏验证临时数据库和随包扩展，无须登录。正常启动后需登录兼容的总控并同步工作流。**试用包中的授权动作会在所选真实环境生效，包括实际付款。** 请先用隔离的测试账号、只读模式及专用测试环境核对。

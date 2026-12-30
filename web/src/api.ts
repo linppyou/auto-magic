@@ -28,7 +28,7 @@ export interface Device {
   error_code: string | null
 }
 type Step = 'queue' | 'resources' | 'prepare' | 'authorize' | 'open' | 'connect' | 'execute' | 'verify' | 'close' | 'finish'
-  | 'ads_target' | 'ads_business' | 'ads_settings' | 'ads_billing' | 'ads_verification' | 'ads_review'
+  | 'ads_target' | 'ads_business' | 'ads_settings' | 'ads_billing' | 'ads_verification' | 'ads_review' | 'ads_api'
 export interface TaskEvent {
   run_id: string
   batch_id: string
@@ -41,6 +41,7 @@ export interface TaskEvent {
   step: Step
   status: 'queued' | 'running' | 'previewed' | 'failed' | 'unknown' | 'cancelled'
     | 'completed' | 'paused' | 'reviewing' | 'verified' | 'rejected' | 'supplement'
+    | 'api_pending' | 'api_approved' | 'api_denied' | 'api_test' | 'api_disabled'
   error_code: string | null
   failed_step: Step | null
   needs_check: boolean

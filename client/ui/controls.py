@@ -1,17 +1,37 @@
 """Shared, native Qt controls for the desktop client."""
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QIcon,
+    QImageReader,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+    QWheelEvent,
+)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QPushButton,
+    QSpinBox,
+    QTabBar,
     QVBoxLayout,
+    QWidget,
 )
 
 # Local vector icons remain sharp on high-DPI displays.
@@ -68,6 +88,186 @@ def button(text, primary=False):
     if primary:
         action.setObjectName("primary")
     return action
+
+
+class _PreviewPicture(QLabel):
+    def __init__(self, picture: QPixmap):
+        super().__init__()
+        self._drag_offset: QPoint | None = None
+        self.setPixmap(picture)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("按住图片拖动预览窗口")
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
+            )
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.window().move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+
+class ImagePicker(QWidget):
+    selection_changed = Signal(str)
+    _thumbnail_size = QSize(128, 80)
+
+    def __init__(self, title: str):
+        super().__init__()
+        self.setAccessibleName(title)
+        self.setAcceptDrops(True)
+        self._preview_dialog: QDialog | None = None
+
+        self.preview_button = button("")
+        self.preview_button.setAccessibleName(f"放大预览{title}")
+        self.preview_button.setToolTip("放大预览")
+        self.preview_button.setIconSize(self._thumbnail_size)
+        self.preview_button.setStyleSheet(f"min-height: {self._thumbnail_size.height()}px;")
+        self.preview_button.clicked.connect(self._show_preview)
+        self.replace_button = button("")
+        self.replace_button.setAccessibleName(title)
+        self.replace_button.clicked.connect(self._pick)
+        self._preview_error = label("无法预览", "muted")
+        self.setFocusProxy(self.replace_button)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(self.preview_button, 1)
+        layout.addWidget(self._preview_error, 1)
+        layout.addWidget(self.replace_button)
+        self.clear()
+
+    def clear(self) -> None:
+        self._close_preview()
+        previous = self.property("selected")
+        self.setProperty("selected", None)
+        self.preview_button.setIcon(QIcon())
+        self.preview_button.hide()
+        self._preview_error.hide()
+        self.replace_button.setText("选择或拖入图片…")
+        if previous:
+            self.selection_changed.emit("")
+
+    def _pick(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(
+            self, self.accessibleName(), "", "图片 (*.jpg *.jpeg *.png)"
+        )
+        if filename:
+            self._select(filename)
+
+    def _select(self, filename: str) -> None:
+        self._close_preview()
+        thumbnail = self._scaled_preview(filename, self._thumbnail_size)
+        self.setProperty("selected", filename)
+        self.preview_button.setIcon(QIcon(thumbnail))
+        self.preview_button.setVisible(not thumbnail.isNull())
+        self._preview_error.setVisible(thumbnail.isNull())
+        self.replace_button.setText("更换图片")
+        self.selection_changed.emit(filename)
+
+    def _show_preview(self) -> None:
+        filename = self.property("selected")
+        if not filename:
+            return
+        if self._preview_dialog is not None:
+            self._preview_dialog.raise_()
+            self._preview_dialog.activateWindow()
+            return
+        screen = self.screen().availableGeometry()
+        bounds = QSize(min(1100, int(screen.width() * 0.75)), min(800, int(screen.height() * 0.78)))
+        picture = self._scaled_preview(filename, bounds, enlarge=True)
+
+        dialog = QDialog(self, Qt.WindowType.Tool)
+        dialog.setWindowTitle(f"{self.accessibleName()}预览")
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.finished.connect(self._preview_finished)
+        layout = QVBoxLayout(dialog)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+        image = label("无法读取图片，请重新选择文件。") if picture.isNull() else _PreviewPicture(picture)
+        layout.addWidget(image)
+        close = button("关闭")
+        close.clicked.connect(dialog.close)
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+
+        self._preview_dialog = dialog
+        dialog.show()
+
+    def _preview_finished(self) -> None:
+        self._preview_dialog = None
+
+    def _close_preview(self) -> None:
+        if self._preview_dialog is not None:
+            self._preview_dialog.reject()
+
+    def _scaled_preview(self, filename: str, size: QSize, *, enlarge: bool = False) -> QPixmap:
+        ratio = self.devicePixelRatioF()
+        bounds = size * ratio
+        reader = QImageReader(filename)
+        reader.setAutoTransform(True)
+        source = reader.size()
+        if source.isEmpty():
+            return QPixmap()
+        # Bound the decode before applying EXIF orientation, which can swap the axes.
+        side = max(bounds.width(), bounds.height())
+        if max(source.width(), source.height()) > side:
+            reader.setScaledSize(source.scaled(QSize(side, side), Qt.AspectRatioMode.KeepAspectRatio))
+        image = reader.read()
+        if image.isNull():
+            return QPixmap()
+        if enlarge or image.width() > bounds.width() or image.height() > bounds.height():
+            image = image.scaled(
+                bounds, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+        pixmap = QPixmap.fromImage(image)
+        pixmap.setDevicePixelRatio(ratio)
+        return pixmap
+
+    def _accept_drop(self, event: QDropEvent) -> str:
+        urls = event.mimeData().urls()
+        filename = ""
+        if (
+            self.isEnabled()
+            and len(urls) == 1
+            and urls[0].isLocalFile()
+            and event.possibleActions() & Qt.DropAction.CopyAction
+        ):
+            candidate = urls[0].toLocalFile()
+            if Path(candidate).suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                filename = candidate
+        if filename:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+        return filename
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        self._accept_drop(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        self._accept_drop(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if filename := self._accept_drop(event):
+            self._select(filename)
 
 
 class ServiceStatus(QLabel):
@@ -132,6 +332,10 @@ def line(parent, *items):
 
 
 class Choice(QComboBox):
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        # Let the enclosing form scroll without changing the current choice.
+        event.ignore()
+
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self)
@@ -141,3 +345,13 @@ class Choice(QComboBox):
         painter.drawLine(x - 4, y - 2, x, y + 2)
         painter.drawLine(x, y + 2, x + 4, y - 2)
         painter.end()
+
+
+class FormSpinBox(QSpinBox):
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        event.ignore()
+
+
+class FormTabBar(QTabBar):
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        event.ignore()

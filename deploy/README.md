@@ -31,6 +31,22 @@ uv run --no-sync python -m deploy.windows --keys $keys --version 1.1.0 --revisio
 
 在「版本管理 → 新建版本」上传新生成的 ZIP 和 JSON，填写更新说明，创建草稿，核对兼容设备数和离线数后确认发布。更新说明仅供显示。单渠道策略在构建时签名，服务端按管理员确认结果激活，不持有签名密钥。已发布版本不可替换。更新元数据默认有效期 90 天，根有效期 5 年。到期前需提前安排后继版本或可信修复安装，首期没有在线根轮换。
 
+## 独立发布 Automa 插件
+
+先在总控部署迁移 `0006`，并在客户端启用插件更新功能。以后保持桥接协议兼容的插件修复可通过插件发布独立交付。使用[插件构建流程](./automa/README.md#从固定源码构建)生成 ZIP，再在受控签名环境使用与首装程序相同的签名目录，指定插件版本、插件发布修订号和支持的客户端范围。以下版本仅为示例，`--version` 须与 ZIP 的清单版本对应，`--min-client` 须使用已验证支持此插件的客户端版本。
+
+```sh
+uv run --no-sync python -m deploy.release --keys "$HOME/AutoMagicSigning" build-plugin \
+  --package dist/automa/auto-magic-preview-0.3.18.zip \
+  --version 0.3.18 --revision 1 --min-client 1.0.31
+```
+
+`--max-client` 可指定客户端兼容上限。`--protocol` 默认使用桥接协议 `1`。构建将生成 `dist/plugins/automa/automa-0.3.18.zip` 及同名 `.json`。发布时备妥同版插件构建生成的源码包，供使用者获取。
+
+管理员在总控打开「工作流 → 发布插件」，上传同一次签名构建的 ZIP 和 JSON，填写更新说明并勾选发布确认。点击「校验并发布插件」后，核对结果中的插件版本、客户端兼容范围和桥接协议。成员可在 Google Ads 区域点击「更新插件」，客户端按版本和桥接协议选择相容的发布。
+
+维护工具可通过管理员会话和 `X-CSRF-Token` 向 `POST /api/v1/admin/plugins/automa/releases` 提交 multipart 字段 `package`、`metadata` 和 `changelog`，并用同路径 `GET` 核对历史记录。刷新网关配置后应验证上传请求体上限与 API 匹配。
+
 ## Windows 验收
 
 1. 在独立测试发布源及两台无 Python 的 Windows 电脑安装首版。使用各自的账号和密码登录，核对网页的实际版本和设备 ID。

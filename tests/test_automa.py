@@ -35,16 +35,37 @@ def test_preview_permissions_and_graph():
     (
         script,
         gmail_script,
+        login_script,
         ads_menu_script,
         ads_language_script,
         ads_campaign_script,
         signup_script,
         payment_script,
+        api_setup,
+        api_access,
     ) = config["content_scripts"]
+    assert api_setup["js"] == ["ads-context.js", "ads-api-setup.js"]
+    assert api_access["js"] == ["ads-context.js", "ads-cloud.js"]
+    assert not api_setup["all_frames"] and not api_access["all_frames"]
+    assert len(api_access["matches"]) == 3 and len(api_setup["matches"]) == 2
+    assert all(
+        url.startswith(("https://ads.google.com/aw/", "https://console.cloud.google.com/"))
+        and url.count("*") == 1
+        and url.endswith("*")
+        and not url.endswith("/*")
+        for entry in (api_access, api_setup)
+        for url in entry["matches"]
+    )
     assert script["include_globs"] == [package.URL, package.WEB_URL]
     assert not script["all_frames"] and "<all_urls>" not in str(script)
     assert gmail_script["matches"] == ["https://mail.google.com/mail/*"]
     assert not gmail_script["all_frames"]
+    assert login_script["matches"] == [
+        "https://accounts.google.com/v2/signin/*",
+        "https://accounts.google.com/v3/signin/*",
+        "https://accounts.google.com/signin/*",
+    ]
+    assert not login_script["all_frames"] and login_script["js"] == ["google-login.js"]
     assert ads_menu_script["matches"] == [
         "https://ogs.google.com/u/*/widget/app*",
         "https://ogs.google.com/widget/app*",

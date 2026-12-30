@@ -66,6 +66,58 @@ test('管理员发布开户工作流与切换默认版本，成员只能使用',
   await expect(page.getByRole('button', { name: '工作流', exact: true })).toHaveCount(0)
 })
 
+test('管理员确认后发布签名插件，成员看不到发布入口', async ({ page }) => {
+  await mockAuth(page, 'admin')
+  await page.route('**/api/v1/dashboard/devices**', route => route.fulfill({ json: list([]) }))
+  await page.route('**/api/v1/admin/workflows**', route => route.fulfill({
+    json: { ...list([]), current_version: null, revision: 0 },
+  }))
+  let attempts = 0
+  await page.route('**/api/v1/admin/plugins/automa/releases', route => {
+    const req = route.request()
+    expect(req.method()).toBe('POST')
+    expect(req.headers()['x-csrf-token']).toBe('csrf-test')
+    expect(req.headers()['content-type']).toMatch(/^multipart\/form-data; boundary=/)
+    expect(req.postData()).toContain('name="package"; filename="automa-0.3.18.zip"')
+    expect(req.postData()).toContain('name="metadata"; filename="automa-0.3.18.json"')
+    expect(req.postData()).toContain('name="changelog"\r\n\r\n修复页面识别\r\n')
+    attempts++
+    if (attempts === 1) return route.fulfill({ status: 422, json: { detail: '插件签名校验失败' } })
+    return route.fulfill({ json: {
+      version: '0.3.18', revision: 1, protocol: 1, min_client: '1.0.31', max_client: '1.1.0',
+    } })
+  })
+  await page.goto('/')
+  await page.getByRole('button', { name: '工作流', exact: true }).click()
+  await page.getByRole('button', { name: '发布插件', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '发布 Automa 插件' })
+  const publish = dialog.getByRole('button', { name: '校验并发布插件' })
+  await expect(publish).toBeDisabled()
+  await dialog.getByLabel('插件包（ZIP）').setInputFiles({
+    name: 'automa-0.3.18.zip', mimeType: 'application/zip', buffer: Buffer.from('zip'),
+  })
+  await dialog.getByLabel('签名清单（JSON）').setInputFiles({
+    name: 'automa-0.3.18.json', mimeType: 'application/json', buffer: Buffer.from('{}'),
+  })
+  await dialog.getByLabel('更新说明').fill(' 修复页面识别 ')
+  await expect(publish).toBeDisabled()
+  expect(attempts).toBe(0)
+  await dialog.getByRole('checkbox', { name: /我确认发布后/ }).check()
+  await publish.click()
+  await expect(dialog.getByRole('alert')).toHaveText('插件签名校验失败')
+  await publish.click()
+  await expect(dialog.getByRole('status')).toContainText('Automa 插件 v0.3.18 已发布')
+  await expect(dialog.getByText('v1.0.31 至 v1.1.0')).toBeVisible()
+  await dialog.getByRole('button', { name: '完成' }).click()
+  await expect(dialog).toBeHidden()
+  expect(attempts).toBe(2)
+
+  await mockAuth(page, 'member')
+  await page.reload()
+  await expect(page.getByRole('button', { name: '设备列表' })).toBeVisible()
+  await expect(page.getByRole('button', { name: '发布插件', exact: true })).toHaveCount(0)
+})
+
 test('原生画布保留自定义动作，缺少格式标记时阻止静默降级', async ({ page }) => {
   await mockAuth(page, 'admin')
   await page.route('**/api/v1/dashboard/devices**', route => route.fulfill({ json: list([]) }))

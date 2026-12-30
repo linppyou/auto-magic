@@ -2,7 +2,8 @@
 
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from ipaddress import ip_address
 from pathlib import Path
@@ -10,6 +11,7 @@ from threading import Lock
 
 import httpx
 
+from ..google_otp import normalize_otp_secret
 from ..reporting import origin
 from ..storage import ClientError, HubSettings
 
@@ -105,7 +107,17 @@ class EnvironmentPage:
     size: int = ENVIRONMENT_PAGE_SIZE
 
 
+@dataclass(frozen=True, repr=False)
+class GmailCredentials:
+    password: str
+    otp_secret: str
+
+
 class HubError(ClientError):
+    pass
+
+
+class HubTeamChanged(HubError):
     pass
 
 
@@ -158,7 +170,7 @@ def _group(data: dict, expected: str = "") -> str:
     # allow a change of team to silently reassign an existing browser hold.
     actual = _id(data.get("groupCode"))
     if actual and expected and actual != expected:
-        raise HubError("Hubstudio 团队已切换，请刷新后重试。")
+        raise HubTeamChanged("Hubstudio 团队已切换，请刷新后重试。")
     return actual or expected
 
 
@@ -407,17 +419,109 @@ class LocalAPI:
             )
         return EnvironmentPage([replace(row, team=team) for row in result], total, page, team)
 
-    def authorize_environment(self, code: str, expected_team: str) -> str:
+    def _environment_record(self, code: str, expected_team: str, *, resume=False) -> tuple[dict, str]:
+        if not code:
+            raise HubError("缺少目标环境编号。")
         data = self._request(
-            "env/list", {"containerCodes": [code], "current": 1, "size": 5}, timeout=self.list_timeout
+            "env/list",
+            {"containerCodes": [code], "current": 1, "size": 5},
+            timeout=min(self.list_timeout, 8) if resume else self.list_timeout,
         )
-        team = _group(data, expected_team)
         rows = data.get("list")
-        if not isinstance(rows, list) or ("total" in data and _id(data["total"]) != str(len(rows))):
-            raise HubError("Hubstudio 未返回完整的环境查询结果，请刷新后重试。")
-        if len(rows) != 1 or not isinstance(rows[0], dict) or _id(rows[0].get("containerCode")) != code:
-            raise HubError("无法确认所选环境的权限，请检查环境和 Hubstudio 团队后刷新。")
-        return _group(rows[0], team)
+        if rows == []:
+            raise HubError("未找到目标环境授权，请检查权限和 Hubstudio 团队后刷新。")
+        if (
+            not isinstance(rows, list)
+            or len(rows) != 1
+            or not isinstance(rows[0], dict)
+            or _id(rows[0].get("containerCode")) != code
+            or ("total" in data and _id(data["total"]) != "1")
+        ):
+            raise HubError("无法唯一确认所选环境的权限，请核对完整的环境查询结果和团队。")
+        team = _group(rows[0], _group(data))
+        if expected_team and (team or resume) and team != expected_team:
+            raise HubError("Hubstudio 团队已切换或无法确认原团队，请刷新后重试。")
+        return rows[0], team or expected_team
+
+    def environment(self, code: str, expected_team: str, *, resume: bool = False) -> tuple[str, str]:
+        """A filtered lookup is never a replacement for the full environment list."""
+        row, team = self._environment_record(code, expected_team, resume=resume)
+        name = row.get("containerName")
+        return name[:150] if isinstance(name, str) and name else code, team
+
+    def authorize_environment(self, code: str, expected_team: str) -> str:
+        return self.environment(code, expected_team)[1]
+
+    def _pages(self, endpoint: str, team: str, **filters) -> Iterator[tuple[list[dict], str]]:
+        count = 0
+        for page in range(1, 101):
+            data = self._request(
+                endpoint, {**filters, "current": page, "size": 200}, timeout=self.list_timeout
+            )
+            team = _group(data, team)
+            rows = data.get("list")
+            total = _id(data.get("total"))
+            if not isinstance(rows, list) or ("total" in data and not total.isdecimal()):
+                raise HubError("Hubstudio 未返回完整的查询结果。")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise HubError("Hubstudio 返回的记录格式不正确。")
+                team = _group(row, team)
+            yield rows, team
+            count += len(rows)
+            if total:
+                if count == int(total):
+                    return
+                if count > int(total) or not rows:
+                    break
+            elif len(rows) < 200:
+                return
+        raise HubError("Hubstudio 查询结果不完整，请刷新后重试。")
+
+    def _gmail_account(self, email: str, team: str) -> tuple[dict | None, str]:
+        account = None
+        for rows, team in self._pages("account/list", team, accountName=email):
+            for row in rows:
+                if (
+                    str(row.get("siteName") or "").casefold() != "gmail"
+                    or str(row.get("accountName") or "").casefold() != email.casefold()
+                ):
+                    continue
+                if account is not None:
+                    raise HubError("Hubstudio 有多条相同的 Gmail 记录，请先核对。")
+                account = row
+        return account, team
+
+    def gmail_credentials(
+        self, code: str, email: str, expected_team: str = ""
+    ) -> GmailCredentials | None:
+        """Read only the Gmail account associated with this authorized environment."""
+        if not email:
+            return None
+        environment, team = self._environment_record(code, expected_team)
+        accounts = environment.get("accounts")
+        if not isinstance(accounts, list) or not all(isinstance(row, dict) for row in accounts):
+            return None
+        associated = [
+            str(row.get("accountName") or "").casefold()
+            for row in accounts
+            if str(row.get("platformName") or row.get("siteName") or "").casefold() == "gmail"
+        ]
+        if associated != [email.casefold()]:
+            return None
+        account, _ = self._gmail_account(email, team)
+        if account is None:
+            return None
+        password, saved = account.get("accountPassword"), account.get("otpSecret")
+        if not isinstance(saved, str):
+            return None
+        secret = normalize_otp_secret(saved)
+        if saved and not secret:
+            return None
+        password = password if isinstance(password, str) else ""
+        if not password and not secret:
+            return None
+        return GmailCredentials(password, secret)
 
     def list_groups(self) -> list[str]:
         rows = self._request("group/list", {}).get("list")
@@ -437,11 +541,13 @@ class LocalAPI:
         marker: str,
         checkpoint: Callable[[str, str], None],
         password: str = "",
+        otp_secret: str = "",
         name: str = "",
         group: str = "",
         code: str = "",
         pending: str = "",
         team: str = "",
+        trace: Callable = nullcontext,
     ) -> str:
         """Create once, then reconcile the exact task-owned environment on retry."""
         from .provision import Provision
@@ -453,9 +559,11 @@ class LocalAPI:
             marker=marker,
             checkpoint=checkpoint,
             password=password,
+            otp_secret=otp_secret,
             name=name or email,
             group=group,
             team=team,
+            trace=trace,
         ).run(code, pending)
 
     def statuses(self, codes, *, cancel=None, expected_team: str | None = None) -> dict[str, Status]:

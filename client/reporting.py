@@ -23,6 +23,10 @@ class TaskConflict(ClientError):
     """Only permanent event identity conflicts are isolated from retries."""
 
 
+class TaskSchemaError(ClientError):
+    """The server rejected the entire event batch before writing any rows."""
+
+
 def origin(value: str, *, local=False) -> str:
     message = "请填写本机回环地址和端口。" if local else "请填写总控 HTTPS 根地址，勿附路径或参数。"
     try:
@@ -96,6 +100,8 @@ def _send(address: str, endpoint: str, payload: dict, token: str = "") -> dict:
             return {}
         if endpoint == "task-events" and response.status_code == 409:
             raise TaskConflict("任务记录与总控冲突，需核实。")
+        if endpoint == "task-events" and response.status_code == 422:
+            raise TaskSchemaError("总控不支持这批任务事件，请检查总控版本。记录保留在本机等待补报。")
         if endpoint == "heartbeat" and response.status_code == 422 and "runtime" in payload:
             # A legacy service rejects unknown fields. Keep reporting presence during rollout.
             return _send(address, endpoint, {k: v for k, v in payload.items() if k != "runtime"}, token)

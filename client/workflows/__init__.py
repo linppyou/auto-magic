@@ -167,7 +167,7 @@ def execute(
                     request.code,
                     request.workflow_id,
                     FLOW_VERSION,
-                    bundle.DIGEST,
+                    "",
                     int(time.time()),
                 ),
             )
@@ -203,12 +203,16 @@ def _execute(hub, request, result, progress, on_step, before_open):
 
     try:
         begin("prepare")
-        with hub.operation():
-            extension = bundle.prepare(hub.data_dir)
+        with hub.operation(), storage.writing(hub.data_dir) as db:
+            plugin = bundle.active(hub.data_dir)
+            db.execute(
+                "UPDATE workflow_runs SET package_digest=? WHERE run_id=? AND outcome='running'",
+                (plugin.digest, request.run_id),
+            )
         begin("authorize")
         with hub.preview_session(
             request.code,
-            extension,
+            plugin.path,
             expected_team=request.expected_team or None,
             before_open=allowed,
             on_open=lambda: begin("open"),
@@ -221,7 +225,11 @@ def _execute(hub, request, result, progress, on_step, before_open):
                     hub.check_preview(request.code, port)
 
                 response = transport.dispatch(
-                    port, request.payload(), guard, on_send=lambda: begin("execute")
+                    port,
+                    request.payload(),
+                    guard,
+                    on_send=lambda: begin("execute"),
+                    version_name=plugin.version_name,
                 )
                 begin("verify")
                 result.fields = verify(request, response)

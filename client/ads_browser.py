@@ -3,8 +3,8 @@
 import json
 import re
 import time
-from collections.abc import Callable
-from contextlib import closing, contextmanager, suppress
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,12 +12,15 @@ import httpx
 import psutil
 import websocket
 
+from contracts.plugin_manifest import BRIDGE_PAGE
+
 from . import storage
 from .hubstudio import Environments, process_identity
 from .storage import ClientError, Hold
 from .workflows import bundle, transport
 
-BRIDGE_URL = f"chrome-extension://{bundle.EXTENSION_ID}/auto-magic.html"
+BRIDGE_URL = f"chrome-extension://{bundle.EXTENSION_ID}/{BRIDGE_PAGE}"
+_LOAD_EXTENSION = "--load-extension="
 _CONNECTION_ERRORS = (
     OSError,
     ValueError,
@@ -43,13 +46,24 @@ def _browser_endpoint(port: int) -> str:
     return url.geturl()
 
 
-def _recover_port(hold: Hold, extension: Path) -> int:
+def _owned_process(hold: Hold) -> psutil.Process:
     # An environment ID alone never grants control over an already open browser.
     if not hold.pid or not hold.created or process_identity(hold.pid, hold.marker) != hold.created:
         raise ClientError("请核对原浏览器实例是否仍在运行。")
+    return psutil.Process(hold.pid)
+
+
+def _loaded_extension(process: psutil.Process) -> str:
+    args = [arg[len(_LOAD_EXTENSION) :] for arg in process.cmdline() if arg.startswith(_LOAD_EXTENSION)]
+    if len(args) != 1 or not args[0]:
+        raise ClientError("原实例加载了其他版本的扩展，请先核对。")
+    return args[0]
+
+
+def _recover_port(hold: Hold, extension: Path) -> int:
     try:
-        process = psutil.Process(hold.pid)
-        if f"--load-extension={extension}" not in process.cmdline():
+        process = _owned_process(hold)
+        if _loaded_extension(process) != str(extension):
             raise ClientError("原实例加载了其他版本的扩展，请先核对。")
         endpoints = []
         for conn in process.net_connections(kind="tcp"):
@@ -76,13 +90,14 @@ def _socket(endpoint: str):
 class Bridge:
     """CDP can only dispatch structured calls to a verified, extension-owned document."""
 
-    def __init__(self, port: int, guard: Callable[[], None]):
+    def __init__(self, port: int, guard: Callable[[], None], version_name: str | None = None):
         self.guard = guard
         self.ws = None
         self.sequence = 0
         self.target = None
         self.editor = False
         self.port = port
+        self.version_name = version_name or bundle.RUNTIME_VERSION
         guard()
         try:
             self._connect()
@@ -109,7 +124,7 @@ class Bridge:
             self.target = None
             raise ValueError
         self.ws = _socket(f"ws://127.0.0.1:{self.port}/devtools/page/{self.target}")
-        expected = json.dumps("1.29.12 / Auto Magic " + bundle.VERSION)
+        expected = json.dumps(self.version_name)
         expression = (
             f"location.href === {json.dumps(BRIDGE_URL)} && typeof autoMagicAds === 'function'"
             f" && chrome.runtime.getManifest().version_name === {expected} && globalThis"
@@ -178,46 +193,86 @@ def session(
     *,
     resume_marker: str | None = None,
     expected_team: str | None = None,
+    on_bind: Callable[[str], None] | None = None,
+    require_existing: bool = False,
     check_cancelled: Callable[[], None] = lambda: None,
     progress: Callable[[str], None] = lambda _: None,
-):
+    trace: Callable = nullcontext,
+) -> Iterator[tuple[Bridge, Hold]]:
     """Return a verified port and exclusive environment, keeping the session open on pause."""
     with hub.workflow(code):
         check_cancelled()
-        extension = bundle.prepare(hub.data_dir).resolve()
-        if str(extension).startswith(("\\\\", "//")) or any(c in str(extension) for c in ',"\r\n'):
-            raise ClientError("插件目录无效。")
-        check_cancelled()
         hold = storage.holds(hub.data_dir).get(code)
+        plugin = None
         if hold:
-            hold = hub.refresh_hold(code, expected_team=expected_team or "")
-            check_cancelled()
-        if hold:
-            if hold.marker != resume_marker:
-                raise ClientError("此环境已被占用，请从原任务继续，或先在 HubStudio 核对。")
-            port = _recover_port(hold, extension)
-            hub._ports[hold.marker] = port
-        else:
 
-            def before_launch():
+            def recover() -> int:
+                nonlocal plugin
+                progress("正在核对原浏览器进程、调试端口和扩展版本…")
+                check_cancelled()
+                with trace("extension.verify"):
+                    try:
+                        path = _loaded_extension(_owned_process(hold))
+                    except psutil.Error:
+                        raise ClientError("请核对原浏览器实例是否仍在运行。") from None
+                    plugin = bundle.for_running_browser(hub.data_dir, path)
+                return _recover_port(hold, plugin.path)
+
+            try:
+                if not resume_marker or hold.marker != resume_marker or hold.container_code != code:
+                    raise ClientError("此环境已被占用，请从原任务继续，或先在 HubStudio 核对。")
+                progress("正在等待 HubStudio 核对目标环境授权、团队和运行状态…")
+                with trace("browser.resume"):
+                    port = hub.resume_port(hold, recover, expected_team or "")
+            except ClientError as exc:
+                if require_existing:
+                    raise transport.Unconfirmed(f"{exc} 上次提交结果待核对，禁止重提。") from None
+                raise
+        elif require_existing:
+            raise transport.Unconfirmed("原环境已丢失，请核对上次操作，禁止另开环境重提。")
+        else:
+            with trace("extension.verify"):
+                plugin = bundle.active(hub.data_dir)
+                extension = plugin.path
+                if str(extension).startswith(("\\\\", "//")) or any(
+                    c in str(extension) for c in ',"\r\n'
+                ):
+                    raise ClientError("插件目录无效。")
+            check_cancelled()
+
+            def remember() -> None:
                 check_cancelled()
                 progress("正在等待 HubStudio 启动浏览器…")
                 check_cancelled()
+                if on_bind is not None:
+                    opening = storage.holds(hub.data_dir).get(code)
+                    if not opening:
+                        raise ClientError("未能记录启动环境，本次未执行。")
+                    on_bind(opening.marker)
 
-            hold, port = hub._open(
-                code, extension=extension, expected_team=expected_team, on_open=before_launch
-            )
-        if not hold or not port:
+            progress("正在等待 HubStudio 核对目标环境授权并打开浏览器…")
+            with trace("browser.open"):
+                hold, port = hub._open(
+                    code, extension=extension, on_open=remember, expected_team=expected_team
+                )
+        if not hold or not port or plugin is None:
             raise ClientError("未能确认开户浏览器连接，请在 HubStudio 核对。")
         check_cancelled()
         progress("正在连接 Automa 扩展…")
         check_cancelled()
 
-        def guard():
+        def guard() -> None:
             hub.check_preview(code, port, expected=hold)
 
-        bridge = Bridge(port, guard)
+        try:
+            with trace("extension.connect"):
+                bridge = Bridge(port, guard, plugin.version_name)
+        except ClientError as exc:
+            if require_existing:
+                raise transport.Unconfirmed(f"{exc} 上次提交结果待核对，禁止重提。") from None
+            raise
         try:
             yield bridge, hold
         finally:
-            bridge.close()
+            with trace("extension.disconnect"):
+                bridge.close()

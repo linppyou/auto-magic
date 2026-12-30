@@ -2,11 +2,13 @@
 
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import pytest
@@ -17,8 +19,9 @@ from test_server import system as system
 
 from client.ads_browser import Bridge, _browser_endpoint
 from client.ads_flow import Flow
-from client.ads_state import Checkpoint
+from client.ads_state import Checkpoint, find
 from client.workflows import bundle
+from client.workflows.transport import Unconfirmed
 from contracts.ads_catalog import normalize_graph
 
 pytestmark = pytest.mark.skipif(
@@ -116,6 +119,7 @@ def browser_session(tmp_path):
             ],
         ) as context,
     ):
+        context.route(re.compile(r"^https?://"), lambda route: route.abort())
         context.route(
             "https://ads.google.com/**", lambda route: route.fulfill(content_type="text/html", body=SITE)
         )
@@ -170,26 +174,180 @@ def prepared_tab(context):
     return page, tab
 
 
-def test_editable_standalone_fill_then_click_changes_real_controls(chromium, device):
+def test_recover_intro_adopts_the_restored_business_tab_without_restarting(chromium, device):
     context, bridge = chromium
     page, tab = prepared_tab(context)
-    page.evaluate("""() => {
-        document.querySelector('main h1').textContent = 'Tell us about your business';
+    graph = normalize_graph(
+        {
+            "schemaVersion": 2,
+            "nodes": [
+                {"id": "manual", "label": "trigger", "data": {"type": "manual"}},
+                {
+                    "id": "fill",
+                    "label": "ads-action",
+                    "data": {
+                        "control": "business.website",
+                        "label": "Enter a web page URL*",
+                    },
+                },
+            ],
+            "edges": [
+                {
+                    "source": "manual",
+                    "target": "fill",
+                    "sourceHandle": "manual-output-1",
+                    "targetHandle": "fill-input-1",
+                }
+            ],
+        }
+    )
+    task = request("create", cid="", website_url="test.com")
+    record = Checkpoint(device.root, device.profile.device_id, task, "1.0.0", graph, False)
+    record.state.update(
+        marker="old-browser",
+        tab=tab + 1000,
+        cid=TARGET["cid"],
+        pending="nav:intro",
+        intro_recovery_marker="new-browser",
+    )
+    record.begin()
+    page_count = len(context.pages)
+    calls = []
+
+    def send(op, **data):
+        calls.append((op, data))
+        data.pop("allow_login", None)
+        return bridge.send(op, **data)
+
+    runner = Flow(record, SimpleNamespace(send=send), lambda *_: None, lambda: False)
+    result, _ = runner.recover_intro("new-browser")
+    assert result == "completed" and record.state["tab"] == tab
+    assert record.state["completed_navigation"] == ["nav:intro"]
+    assert (
+        len(context.pages) == page_count
+        and page.locator("#website").input_value() == "https://test.com/"
+    )
+    assert calls[0][0] == "recover-intro" and calls[1][1]["request"]["mode"] == "check"
+    writes = [
+        data["request"] for op, data in calls if op == "page" and data["request"]["action"] != "read"
+    ]
+    assert [write["expectedStage"] for write in writes] == ["business"]
+    assert not page.evaluate("steps.length")  # No form navigation in this one-node workflow.
+
+
+def test_first_signup_waits_on_the_original_ads_chooser_tab(chromium, device):
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    pages_before = len(context.pages)
+    chooser = "https://ads.google.com/nav/selectaccount"
+    business = "https://ads.google.com/aw/signup/aboutyourbusiness"
+    existing = "https://ads.google.com/aw/overview?ocid=1234567890"
+    visits = []
+
+    def serve_existing(route):
+        visits.append(True)
+        route.abort()
+
+    context.route(existing, serve_existing)
+    context.route(
+        chooser,
+        lambda route: route.fulfill(
+            content_type="text/html",
+            body=f"""<h1>Select a Google Ads account</h1>
+            <a href="{existing}">Existing account 123-456-7890</a>
+            <script>window.redirect = () => setTimeout(() => location.assign({json.dumps(business)}), 50);
+            </script>""",
+        ),
+    )
+    page.goto(chooser)
+    graph = normalize_graph(
+        {
+            "schemaVersion": 2,
+            "nodes": [
+                {"id": "manual", "label": "trigger", "data": {"type": "manual"}},
+                {
+                    "id": "fill",
+                    "label": "ads-action",
+                    "data": {
+                        "control": "business.website",
+                        "label": "Enter a web page URL*",
+                    },
+                },
+            ],
+            "edges": [
+                {
+                    "source": "manual",
+                    "target": "fill",
+                    "sourceHandle": "manual-output-1",
+                    "targetHandle": "fill-input-1",
+                }
+            ],
+        }
+    )
+    task = request("create", cid="", website_url="test.com")
+    record = Checkpoint(device.root, device.profile.device_id, task, "1.0.0", graph, True)
+    record.state["tab"] = tab
+    record.begin()
+    observed = []
+
+    def send(operation, **data):
+        result = bridge.send(operation, **data)
+        action = data.get("request", {}).get("action")
+        observed.append((operation, action, result.get("stage"), result.get("documentId")))
+        return result
+
+    def progress(_, message):
+        if "等待 Ads 账号选择页" in message:
+            page.evaluate("window.redirect()")
+
+    flow = Flow(
+        record,
+        SimpleNamespace(send=send),
+        progress,
+        lambda: False,
+        sleep=lambda seconds: page.wait_for_timeout(seconds * 1000),
+    )
+    assert flow.run()[0] == "completed"
+    assert record.state["tab"] == tab and len(context.pages) == pages_before
+    assert page.url == business and page.locator("#website").input_value() == "https://test.com/"
+    assert not visits
+    assert observed[1][:3] == ("page", "read", "accounts")
+    assert observed[1][3] != next(row[3] for row in observed if row[2] == "business")
+    assert [action for _, action, _, _ in observed if action not in (None, "read")] == ["advance"]
+
+
+@pytest.mark.parametrize(
+    ("site_label", "aria_label"),
+    [("Campaign destination", ""), ("Enter a web page URL*", "Enter a web page URL, required")],
+    ids=["custom-label", "visible-label-with-aria"],
+)
+def test_editable_standalone_fill_then_click_changes_real_controls(
+    chromium, device, site_label, aria_label
+):
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    page.evaluate(
+        """([siteLabel, ariaLabel]) => {
+        document.querySelector('main h1').textContent = ariaLabel
+            ? 'What’s your business name?' : 'Tell us about your business';
         const website = document.querySelector('#website');
-        website.parentElement.firstChild.textContent = 'Campaign destination';
+        website.parentElement.firstChild.textContent = siteLabel;
+        if (ariaLabel) website.setAttribute('aria-label', ariaLabel);
         const next = document.querySelector('main button');
         next.onclick = () => { window.chosenButton = 'Next'; };
         const alternate = next.cloneNode(true);
         alternate.textContent = 'Continue';
         alternate.onclick = () => { window.chosenButton = 'Continue'; };
         next.after(alternate);
-    }""")
+    }""",
+        [site_label, aria_label],
+    )
     nodes = [
         {"id": "manual", "label": "trigger", "data": {"type": "manual"}},
         {
             "id": "fill-site",
             "label": "ads-action",
-            "data": {"control": "business.website", "label": "Campaign destination"},
+            "data": {"control": "business.website", "label": site_label},
         },
         {
             "id": "click-alternate",
@@ -220,6 +378,10 @@ def test_editable_standalone_fill_then_click_changes_real_controls(chromium, dev
 def test_complete_mock_signup_chromium(chromium, device, editable):
     context, bridge = chromium
     page, tab = prepared_tab(context)
+    page.evaluate("""() => {
+        document.querySelector('main h1').textContent = 'What’s your business name?';
+        document.querySelector('#website').setAttribute('aria-label', 'Enter a web page URL, required');
+    }""")
     data = request(
         "create",
         ["settings", "save_payment", "submit_billing", "terms", "submit_identity"],
@@ -244,6 +406,9 @@ def test_complete_mock_signup_chromium(chromium, device, editable):
     checkpoint = Checkpoint(device.root, device.profile.device_id, data, "1.2.3", graph, False)
     checkpoint.state["tab"] = tab
     checkpoint.begin()
+    checkpoint.state["pending"] = "nav:intro"
+    checkpoint.save("等待确认介绍页后的跳转", "unknown")
+    original = Checkpoint.restore(device.root, find(device.root, checkpoint.owner, data.task_id))
     seen = set()
     now = [1000.0]
 
@@ -252,7 +417,7 @@ def test_complete_mock_signup_chromium(chromium, device, editable):
         page.wait_for_timeout(5)
 
     flow = Flow(
-        checkpoint,
+        original,
         bridge,
         lambda step, msg: seen.add(step),
         lambda: False,
@@ -271,7 +436,7 @@ def test_complete_mock_signup_chromium(chromium, device, editable):
     }
     assert page.evaluate("steps.length") == 14
     assert page.evaluate("steps.every(([key,ok])=>ok)")
-    assert checkpoint.state["used"] == [
+    assert original.state["used"] == [
         "settings",
         "billing.profile",
         "payment.card",
@@ -281,7 +446,8 @@ def test_complete_mock_signup_chromium(chromium, device, editable):
         "identity.front",
         "identity.document",
     ]
-    assert not checkpoint.state.get("pending")
+    assert "nav:intro" in original.state["completed_navigation"]
+    assert not original.state.get("pending")
 
 
 def open_editor(context, bridge):
@@ -485,6 +651,61 @@ def test_only_check_and_recheck_identity_before_action(chromium):
         assert page.locator("#website").input_value() == ""
 
 
+def test_manual_sidebar_and_stale_success_in_isolated_browser(chromium, device):
+    """Use a real cross-origin child frame backed exclusively by local routes."""
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    context.route(
+        "https://ads.google.com/aw/policy/account",
+        lambda route: route.fulfill(
+            content_type="text/html", path=Path("tests/fixtures/ads-manual-policy.html")
+        ),
+    )
+    context.route(
+        "https://payments.google.com/**",
+        lambda route: route.fulfill(
+            content_type="text/html", body="<main>Simulated sidebar, no input fields</main>"
+        ),
+    )
+    page.goto("https://ads.google.com/aw/policy/account")
+    record = Checkpoint(device.root, device.profile.device_id, request(), "1.2.3", device.graph, False)
+    record.state["tab"] = tab
+    record.begin()
+    now = [100.0]
+    notices = []
+
+    def progress(stage, message):
+        if stage != "ads_verification":
+            return
+        notices.append(message)
+        if "请本人" in message:
+            assert page.evaluate("clicked") == 0
+            page.evaluate("showPanel()")
+            page.frame_locator("iframe").locator("main").wait_for()
+        elif "侧栏" in message:
+            assert record.snapshot.get("verification") != "verified"
+            read = bridge.send("page", request={"mode": "check", "action": "read", "params": TARGET})
+            assert read["manualFrame"] and read["verification"] == "required"
+            assert "source=mock" not in str(read)
+            assert bridge.send("refresh", documentId=read["documentId"], target=TARGET).get("error")
+            page.evaluate("hidePanel()")
+        elif "已回到原账号的验证页" in message:
+            assert record.snapshot.get("verification") != "verified"
+            page.evaluate("verified()")
+
+    def tick(seconds):
+        now[0] += seconds
+        assert now[0] < 150, notices
+        page.wait_for_timeout(5)
+
+    status, _ = Flow(record, bridge, progress, lambda: False, clock=lambda: now[0], sleep=tick).run()
+    assert status == "verified"
+    assert all(
+        any(part in line for line in notices) for part in ("请本人", "侧栏", "尚未读到", "连续两次")
+    )
+    assert not record.state.get("awaiting_person") and page.evaluate("clicked") == 0
+
+
 def test_framed_payment_requires_bound_parent_and_single_grant(chromium):
     context, bridge = chromium
     frame_url = "https://payments.google.com/payments/test/form"
@@ -544,10 +765,32 @@ def test_framed_payment_requires_bound_parent_and_single_grant(chromium):
     assert bridge.send("page", **args, request=action)["error"] == "already-submitted"
 
 
-def test_signup_starts_in_gmail_and_tracks_the_new_ads_tab(chromium):
+@pytest.mark.parametrize(
+    ("task_email", "mailbox_email", "matches"),
+    [
+        (TARGET["email"], TARGET["email"], True),
+        ("mem.ber@gmail.com", "member@gmail.com", True),
+        ("mem.ber@example.test", "member@example.test", False),
+        ("mem.ber@gmail.com", "another@gmail.com", False),
+    ],
+    ids=["exact", "gmail-dots", "workspace-dots", "wrong-mailbox"],
+)
+def test_signup_opens_google_sign_in_then_gmail_and_tracks_the_new_ads_tab(
+    chromium, task_email, mailbox_email, matches
+):
     context, bridge = chromium
-    gmail = """<html lang="en-US"><body>
-        <a aria-label="Google Account (member@example.test)" href="#">Profile</a>
+    sign_in = "https://accounts.google.com/ServiceLogin"
+    mailbox = "https://mail.google.com/mail/u/0/"
+    google_args = {"service": "mail", "continue": "https://mail.google.com/mail/"}
+    sign_in_requests = []
+
+    def google_login(route):
+        sign_in_requests.append(parse_qs(urlsplit(route.request.url).query))
+        route.fulfill(content_type="text/html", body="<h1>Sign in to Gmail</h1>")
+
+    context.route(re.compile(r"^https://accounts\.google\.com/ServiceLogin\?"), google_login)
+    gmail = f"""<html lang="en-US"><body>
+        <a aria-label="Google Account ({mailbox_email})" href="#">Profile</a>
         <button aria-label="Google apps" onclick="document.querySelector('iframe').hidden=false">Apps</button>
         <iframe hidden src="https://ogs.google.com/u/0/widget/app"></iframe></body></html>"""
     tile = '<a href="https://ads.google.com/aw/signup/aboutyourbusiness" target="_blank">Google Ads</a>'
@@ -555,28 +798,279 @@ def test_signup_starts_in_gmail_and_tracks_the_new_ads_tab(chromium):
         "https://mail.google.com/**", lambda r: r.fulfill(content_type="text/html", body=gmail)
     )
     context.route("https://ogs.google.com/**", lambda r: r.fulfill(content_type="text/html", body=tile))
+    ads_page = SITE.replace(TARGET["email"], mailbox_email)
+    context.route(
+        "https://ads.google.com/**", lambda r: r.fulfill(content_type="text/html", body=ads_page)
+    )
     host = context.pages[0]
     # Tabs started through chrome.tabs.create can skip Playwright routing for
     # their very first request. DNS is disabled, so direct these to the fixture.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        opening = pool.submit(bridge.send, "start", mode="create", email=TARGET["email"])
+        start = dict(mode="create", email=task_email)
+        opening = pool.submit(bridge.send, "start", **start)
         mail = None
         for _ in range(180):
             host.wait_for_timeout(100)
             for page in context.pages:
-                if page.url == "chrome-error://chromewebdata/":
-                    if mail is None:
-                        mail = page
-                        page.goto("https://mail.google.com/mail/u/0/")
-                    elif page is not mail:
-                        page.goto("https://ads.google.com/aw/signup/aboutyourbusiness")
-                elif page.url.startswith("https://mail.google.com/") and mail is None:
+                if page.url.startswith(sign_in + "?"):
                     mail = page
-                    page.goto("https://mail.google.com/mail/u/0/")
+                elif mail is None and page.url == "chrome-error://chromewebdata/":
+                    mail = page
+                    page.goto(f"{sign_in}?{urlencode(google_args)}")
             if opening.done():
                 break
-        assert opening.result().get("ok")
+        assert opening.result()["loginTab"]
+        assert mail and mail.url.startswith(sign_in + "?")
+        mail.goto(mailbox)
+        pages_before = len(context.pages)
+        opening = pool.submit(bridge.send, "start", **start)
+        for _ in range(180):
+            host.wait_for_timeout(100)
+            for page in context.pages:
+                if page is not mail and page.url == "chrome-error://chromewebdata/":
+                    page.goto("https://ads.google.com/aw/signup/aboutyourbusiness")
+            if opening.done():
+                break
+        result = opening.result()
+    assert len(sign_in_requests) == 1
+    assert all(sign_in_requests[0].get(key) == [value] for key, value in google_args.items())
+    if not matches:
+        assert result["error"] == "identity-mismatch"
+        assert [step["name"] for step in result["mailSteps"]] == ["gmail.entry", "gmail.language"]
+        assert len(context.pages) == pages_before and mail.locator("iframe").is_hidden()
+        return
+    assert result.get("ok"), result
     host.wait_for_timeout(300)
-    status = bridge.send("page", request={"action": "read", "mode": "check", "params": TARGET})
+    target = dict(TARGET, email=task_email)
+    status = bridge.send("page", request={"action": "read", "mode": "check", "params": target})
     assert status["stage"] == "business"
-    assert status["identity"] == TARGET
+    assert status["identity"] == target
+
+
+def test_check_on_unaccepted_terms_only_reports_signup(chromium, device):
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    page.evaluate("render('billing')")
+    record = Checkpoint(
+        device.root, device.profile.device_id, request("check"), "1.2.3", device.graph, False
+    )
+    record.state["tab"] = tab
+    record.begin()
+    status, _ = Flow(record, bridge, lambda *_: None, lambda: False).run()
+    assert status == "completed" and "manual_terms" not in record.state
+    assert not page.locator("main input").is_checked() and page.evaluate("steps.length") == 0
+
+
+@pytest.mark.parametrize(
+    "receipt", ["USD 1.00", "2.50 EUR", "USD 2.50", "USD 2.50</p><p>Amount paid: USD 1.00"]
+)
+def test_payment_checks_actual_receipt_before_dismissing(chromium, device, receipt):
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    page.evaluate(
+        """value => {
+      history.replaceState({}, '', '/aw/policy/account');
+      main.innerHTML='<h1>One-off payment</h1><p>Amount to pay: USD 2.50</p><button>Pay now</button>';
+      main.onclick = () => {
+        window.steps.push('pay');
+        main.innerHTML='<h1>Payment successful</h1><p>Amount paid: '+value+'</p><button>Done</button>';
+        main.onclick=()=>{window.steps.push('receipt');window.render('verified')};
+      };
+    }""",
+        receipt,
+    )
+    record = Checkpoint(
+        device.root, device.profile.device_id, request("resume", ["pay"]), "1.2.3", device.graph, False
+    )
+    record.state["tab"] = tab
+    record.begin()
+
+    def run():
+        return Flow(record, bridge, lambda *_: None, lambda: False).run()
+
+    if receipt == "USD 2.50":
+        assert run()[0] == "verified"
+        assert page.evaluate("steps") == ["pay", "receipt"]
+    else:
+        with pytest.raises(Unconfirmed, match="回执"):
+            run()
+        assert record.state["pending"] == "pay"
+        with pytest.raises(Unconfirmed, match="回执"):
+            run()
+        assert page.evaluate("steps") == ["pay"]
+
+
+def test_authorized_identity_drawer_rechecks_frame_and_account(chromium, device):
+    context, bridge = chromium
+    url = "https://payments.google.com/gp/w/u/0/identityverification?source=mock"
+    context.route(
+        "https://payments.google.com/**",
+        lambda route: route.fulfill(
+            content_type="text/html",
+            body="""<h2>Identity verification</h2>
+        <input aria-label="Last 4 digits of your Social Security number">
+        <button onclick="parent.postMessage(document.querySelector('input').value==='0000'?'done':'wrong','https://ads.google.com')">Submit</button>""",
+        ),
+    )
+    page, tab = prepared_tab(context)
+    page.evaluate(
+        """src => {
+      history.replaceState({}, '', '/aw/policy/account');
+      main.innerHTML='<h1>Advertiser verification</h1><iframe src="'+src+'"></iframe>';
+      window.addEventListener('message',e=>{
+        if(e.data==='done'){window.steps.push('verified');render('verified')}
+      });
+    }""",
+        url,
+    )
+    page.frame_locator("iframe").locator("input").wait_for()
+    bridge.send("start", mode="resume", tab=tab, email=TARGET["email"])
+    request_base = {"action": "read", "params": TARGET, "mode": "resume"}
+    observation = bridge.send("page", request=request_base)
+    assert observation["manualVerification"] and "identityDocument" not in observation
+    state = bridge.send("page", request={**request_base, "allowIdentity": True})
+    assert state["identityScope"] == "personal" and state["identityDocument"]
+    command = dict(
+        request={
+            **request_base,
+            "action": "advance",
+            "expectedStage": "identity",
+            "allowIdentity": True,
+            "identityScope": "personal",
+            "params": {**TARGET, "identity": {"ssn": "0000"}},
+        },
+        documentId=state["documentId"],
+    )
+    assert bridge.send("page", **command, identityDocument="stale")["error"] == "page-changed"
+    page.locator(".email").evaluate("el=>el.textContent='other@example.test'")
+    assert (
+        bridge.send("page", **command, identityDocument=state["identityDocument"])["error"]
+        == "identity-mismatch"
+    )
+    assert page.frame_locator("iframe").locator("input").input_value() == ""
+    page.locator(".email").evaluate("(el,value)=>el.textContent=value", TARGET["email"])
+    item = request("resume", ["submit_identity"], identity={"ssn": "0000"})
+    record = Checkpoint(device.root, device.profile.device_id, item, "1.2.3", device.graph, False)
+    record.state["tab"] = tab
+    record.begin()
+    assert Flow(record, bridge, lambda *_: None, lambda: False).run()[0] == "verified"
+    assert record.state["used"] == ["identity.ssn"] and page.evaluate("steps") == ["verified"]
+
+
+def test_verification_questions_share_a_document_but_not_answers(chromium, device):
+    context, bridge = chromium
+    page, tab = prepared_tab(context)
+    page.evaluate("""() => {
+      history.replaceState({}, '', '/aw/policy/account');
+      const questions = [
+        ['Do you plan to run European Union political ads?', ['Yes','No'], 1],
+        ["Do you manage Google Ads accounts for other organizations?", ['Yes','No'], 1],
+        ["Who pays for your ads?", ['Sample User pays for their ads','Someone else'], 0],
+      ];
+      function show(i) {
+        if(i===questions.length) return render('verified');
+        const [question,answers,selected]=questions[i];
+        main.innerHTML='<h2>'+question+'</h2>'+answers.map(a=>'<label><input name="a" type="radio">'+a+'</label>').join('')+'<button>Submit</button>';
+        main.onclick=e=>{
+          if(e.target.tagName!=='BUTTON')return;
+          steps.push(main.querySelectorAll("input")[selected].checked);
+          show(i+1);
+        };
+      }
+      show(0);
+    }""")
+    item = request(
+        "resume",
+        ["submit_identity"],
+        identity={
+            "eu_political": False,
+            "manages_others": False,
+            "payer_self": True,
+            "full_name": "Sample User",
+            "ssn": "0000",
+        },
+    )
+    record = Checkpoint(device.root, device.profile.device_id, item, "1.2.3", device.graph, False)
+    record.state["tab"] = tab
+    record.begin()
+    supplied = []
+
+    class Probe:
+        def send(self, op, **payload):
+            values = payload.get("request", {}).get("params", {}).get("identity")
+            if values:
+                supplied.append(set(values))
+                assert "ssn" not in values
+            return bridge.send(op, **payload)
+
+    now = [0.0]
+    result = Flow(
+        record,
+        Probe(),
+        lambda *_: None,
+        lambda: False,
+        clock=lambda: now[0],
+        sleep=lambda t: now.__setitem__(0, now[0] + t),
+    ).run()
+    assert result[0] == "verified" and page.evaluate("steps") == [True, True, True]
+    assert record.state["used"] == ["identity.eu", "identity.organization", "identity.payer"]
+    assert {"eu_political"} in supplied and {"payer_self", "full_name"} in supplied
+
+
+def test_authorized_drawer_intro_then_personal_details(chromium, device):
+    context, bridge = chromium
+    url = "https://payments.google.com/gp/w/identityverification?source=mock"
+    form = """<main><h2>What you'll need for verification</h2><button>Start verification</button></main>
+    <script>
+    const parentPage=document.querySelector('main');
+    parentPage.querySelector('button').onclick=()=>{
+      parentPage.innerHTML='<h2>Confirm your identity</h2><input aria-label="First name"><input aria-label="Last name">'
+        +'<input aria-label="Date of birth"><input aria-label="Last 4 numbers"><button>Submit</button>';
+      parentPage.querySelector('button').onclick=()=>{
+        const values=Array.from(parentPage.querySelectorAll('input'),el=>el.value);
+        if(values.join('/')==='Sample/User/01/02/1990/0000')parent.postMessage('done','https://ads.google.com')
+      }
+    };
+    </script>"""
+    context.route(
+        "https://payments.google.com/**", lambda r: r.fulfill(content_type="text/html", body=form)
+    )
+    page, tab = prepared_tab(context)
+    page.evaluate(
+        """src => {
+      history.replaceState({}, '', '/aw/policy/account');
+      main.innerHTML='<h1>Advertiser verification</h1><iframe src="'+src+'"></iframe>';
+      window.addEventListener("message",e=>{if(e.data==="done"){steps.push("verified");render('verified')}});
+    }""",
+        url,
+    )
+    page.frame_locator("iframe").get_by_text("Start verification").wait_for()
+    item = request(
+        "resume",
+        ["submit_identity"],
+        identity={
+            "ssn": "0000",
+            "full_name": "Sample User",
+            "dob": "1990-01-02",
+            "city": "not-needed-here",
+        },
+    )
+    record = Checkpoint(device.root, device.profile.device_id, item, "1.2.3", device.graph, False)
+    record.state["tab"] = tab
+    record.begin()
+    now = [0.0]
+
+    def tick(t):
+        now[0] += t
+        page.wait_for_timeout(8)
+
+    class Probe:
+        def send(self, op, **payload):
+            assert "not-needed-here" not in str(payload)
+            return bridge.send(op, **payload)
+
+    assert (
+        Flow(record, Probe(), lambda *_: None, lambda: False, clock=lambda: now[0], sleep=tick).run()[0]
+        == "verified"
+    )
+    assert record.state["used"] == ["identity.start", "identity.ssn"]

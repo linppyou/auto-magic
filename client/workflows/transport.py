@@ -8,10 +8,12 @@ from collections.abc import Callable
 import httpx
 import websocket
 
-from ..storage import ClientError
-from .bundle import EXTENSION_ID, VERSION
+from contracts.plugin_manifest import WORKER_SCRIPT
 
-WORKER = f"chrome-extension://{EXTENSION_ID}/background.bundle.js"
+from ..storage import ClientError
+from . import bundle
+
+WORKER = f"chrome-extension://{bundle.EXTENSION_ID}/{WORKER_SCRIPT}"
 
 
 class Unconfirmed(ClientError):
@@ -60,11 +62,11 @@ def _request(ws, seq, method, params, timeout):
     raise TimeoutError
 
 
-def _ready(ws) -> tuple[int, str]:
+def _ready(ws, version_name: str | None = None) -> tuple[int, str]:
     # Chromium exposes the worker target during cold startup, before its
     # entry point and offscreen message listener are installed. Reuse the
     # extension's own harmless startup ping. Never repeat autoMagicRun.
-    version = json.dumps(f"1.29.12 / Auto Magic {VERSION}")
+    version = json.dumps(version_name if version_name is not None else bundle.RUNTIME_VERSION)
     expression = f"""(async () => {{
       if (!globalThis.chrome?.runtime?.getManifest) return false;
       if (chrome.runtime.getManifest().version_name !== {version}) return 'mismatch';
@@ -95,7 +97,12 @@ def _ready(ws) -> tuple[int, str]:
 
 
 def dispatch(
-    port: int, request: dict, guard: Callable[[], None], *, on_send: Callable[[], None] = lambda: None
+    port: int,
+    request: dict,
+    guard: Callable[[], None],
+    *,
+    on_send: Callable[[], None] = lambda: None,
+    version_name: str | None = None,
 ) -> dict:
     sent = False
     ws = None
@@ -105,7 +112,7 @@ def dispatch(
         ws = websocket.create_connection(
             endpoint, timeout=5, suppress_origin=True, redirect_limit=0, http_no_proxy=["127.0.0.1"]
         )
-        sequence, worker_id = _ready(ws)
+        sequence, worker_id = _ready(ws, version_name)
         guard()
         on_send()
         sent = True

@@ -1,0 +1,11 @@
+{
+  "task_id": "example-api-check-001",
+  "environment": "10001",
+  "mode": "api",
+  "params": {
+    "email": "operator@example.test",
+    "cid": "123-456-7890",
+    "api_project": "example-ads-project"
+  },
+  "authorization": { "actions": [] }
+}

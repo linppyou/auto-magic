@@ -8,7 +8,9 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
-from . import auth, devices, downloads, presence, releases, tasks, workflows
+from contracts.release import MAX_METADATA_BYTES
+
+from . import auth, devices, downloads, plugins, presence, releases, tasks, workflows
 from .db import Settings, build_engine, utc_now
 
 
@@ -39,15 +41,18 @@ def create_app(settings: Settings | None = None, *, clock=utc_now) -> FastAPI:
 
     @application.middleware("http")
     async def guard(request: Request, call_next):
-        if request.method == "POST" and request.url.path.rstrip("/") == "/api/v1/admin/releases":
+        upload_path = request.url.path.rstrip("/")
+        desktop_upload = upload_path == "/api/v1/admin/releases"
+        plugin_upload = upload_path == "/api/v1" + plugins.ADMIN_PATH
+        if request.method == "POST" and (desktop_upload or plugin_upload):
             # Reject oversized requests before FastAPI parses multipart uploads.
+            limit = settings.max_package_bytes
+            if plugin_upload:
+                limit = min(limit, plugins.MAX_PACKAGE_BYTES)
             length = request.headers.get("content-length", "")
             if not length.isascii() or not length.isdigit():
                 return JSONResponse({"detail": "上传需提供 Content-Length"}, status_code=411)
-            if (
-                len(length) > 18
-                or int(length) > settings.max_package_bytes + releases.METADATA_LIMIT + 65536
-            ):
+            if len(length) > 18 or int(length) > limit + MAX_METADATA_BYTES + 65536:
                 return JSONResponse({"detail": "上传文件过大"}, status_code=413)
             try:
                 await run_in_threadpool(preflight_upload, request)
@@ -62,6 +67,7 @@ def create_app(settings: Settings | None = None, *, clock=utc_now) -> FastAPI:
         devices.router,
         tasks.router,
         workflows.router,
+        plugins.router,
         releases.router,
         downloads.router,
         presence.router,

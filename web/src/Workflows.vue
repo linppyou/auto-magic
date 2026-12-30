@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
 import { ElButton, ElDialog, ElInput, ElMessage, ElPagination } from 'element-plus'
-import { FileUp, TriangleAlert, Workflow } from '@lucide/vue'
+import { FileUp, PackagePlus, TriangleAlert, Workflow } from '@lucide/vue'
 import ListHeader from './ListHeader.vue'
+import PluginReleaseDialog from './PluginReleaseDialog.vue'
 import { api, messageOf, stamp, type Page } from './api'
 import { useList } from './useList'
 
@@ -28,6 +29,7 @@ type ReleaseGraph = {
 }
 const { data, error, page, loading, refreshed, refresh } = useList<Version, Catalog>(() => '/admin/workflows')
 const selected = shallowRef<Version | 'new'>()
+const showPluginRelease = ref(false)
 const version = ref('')
 const busy = ref(false)
 const problem = ref('')
@@ -179,6 +181,7 @@ async function save() {
 <template>
   <ListHeader title="工作流管理" :loading="loading" :refreshed="refreshed" @refresh="refresh">
     <ElButton type="primary" :disabled="!data" @click="show('new')"><FileUp />发布工作流</ElButton>
+    <ElButton @click="showPluginRelease = true"><PackagePlus />发布插件</ElButton>
   </ListHeader>
   <div v-if="error" class="warning" role="alert"><TriangleAlert />{{ error }}</div>
   <section class="panel" aria-label="Google Ads 开户与验证">
@@ -238,6 +241,7 @@ async function save() {
       </ElButton>
     </template>
   </ElDialog>
+  <PluginReleaseDialog v-if="showPluginRelease" @close="showPluginRelease = false" />
 </template>
 
 <style scoped>

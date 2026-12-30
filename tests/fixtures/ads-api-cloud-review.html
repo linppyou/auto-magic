@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Local Cloud fixture (review)</title>
+<header>
+  <button aria-label="Google Account: Local Member (member@example.test)">Local Member</button>
+  <button aria-label="Current project: demo-local">demo-local</button>
+</header>
+<h1>Google Ads API</h1>
+<main></main>
+<script>
+const main = document.querySelector('main');
+const library = '/apis/library/googleads.googleapis.com';
+const metrics = '/apis/api/googleads.googleapis.com/metrics';
+const overview = '/google/ads-apis/overview';
+function record(action) {
+  const clicks = JSON.parse(localStorage.getItem('fixture-clicks') || '[]');
+  clicks.push(action);
+  localStorage.setItem('fixture-clicks', JSON.stringify(clicks));
+}
+function render() {
+  const clicks = JSON.parse(localStorage.getItem('fixture-clicks') || '[]');
+  if (location.pathname === library && !clicks.includes('enable')) {
+    main.innerHTML = '<button>Enable</button>';
+    main.querySelector('button').onclick = () => {
+      record('enable');
+      location.replace(metrics + location.search);
+    };
+  } else if (location.pathname === metrics || location.pathname === library) {
+    main.textContent = clicks.includes('enable') ? 'Status: Enabled' : 'Status: Disabled';
+  } else if (location.pathname === overview && clicks.includes('enable')) {
+    if (clicks.includes('apply')) {
+      if (localStorage.getItem('fixture-approved') === '1') {
+        main.textContent = 'Current access level: Explorer';
+        return;
+      }
+      main.innerHTML = '<div>Current access level: Test</div>'
+        + '<div>Your application for explorer level access is currently under review. Please check back in a few minutes.</div>';
+      return;
+    }
+    main.innerHTML = '<div>Current access level: Test</div><div>Next access level: Explorer</div>'
+      + '<button>Apply for access</button>';
+    main.querySelector('button').onclick = () => {
+      record('apply');
+      render();
+    };
+  }
+}
+render();
+</script>
+</html>

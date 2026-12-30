@@ -2,27 +2,32 @@
 
 import sqlite3
 from collections import Counter
+from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
+    QHBoxLayout,
     QHeaderView,
+    QPlainTextEdit,
     QProgressBar,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
 )
 
 from contracts.ads_catalog import WORKFLOW_ID
 from contracts.tasks import MAX_CONCURRENCY, TaskEvent
 
-from .. import workflows
+from .. import ads_log, workflows
+from ..ads_inputs import MODES
 from ..tasks import journal
 from ..tasks.resources import REASONS
-from .controls import Choice, button, card, label, line
+from .controls import Choice, FormSpinBox, button, card, label, line
 
 WORKFLOW_NAMES = {**workflows.FLOWS, WORKFLOW_ID: "Google Ads 开户与验证"}
 ERRORS = {
@@ -65,10 +70,178 @@ def put(widget, row, values):
         widget.setItem(row, col, item)
 
 
+def _log_text(events, entries):
+    lines = []
+    finish = events[-1][0] if events and events[-1][0].step == "finish" else None
+    for event, _ in events:
+        if event.step == "finish" and any(row["operation"] == "finish" for row in entries):
+            continue
+        text = f"{journal.STEPS[event.step]}  ·  {journal.OUTCOMES[event.status]}"
+        if event.error_code:
+            text += f"  ·  {ERRORS[event.error_code]}"
+        lines.append((event.occurred_at, text))
+    previous_reason = ""
+    previous_outcome = ""
+    for row in entries:
+        operation, detail, reason = row["operation"], row["detail"], row["reason"]
+        if operation == "login.pause" and previous_outcome == "manual" and reason == previous_reason:
+            continue
+        parts = [ads_log.OPERATIONS.get(operation, "执行步骤")]
+        if operation == "start" and detail in MODES:
+            parts.append(MODES[detail])
+        elif detail:
+            parts.append(ads_log.LOGIN_STEPS.get(detail, journal.STEPS.get(detail, detail)))
+        parts.append(ads_log.OUTCOMES.get(row["outcome"], "待核实"))
+        if row["duration_ms"] is not None:
+            parts.append(f"{row['duration_ms']} ms")
+        if operation == "finish" and not reason and finish and finish.error_code:
+            parts.append(f"{ERRORS[finish.error_code]} [{finish.error_code}]")
+        text = "  ·  ".join(parts)
+        if reason and (
+            reason != previous_reason or previous_outcome == "waiting" and row["outcome"] == "paused"
+        ):
+            text += f"\n    {ads_log.reason_text(operation, reason)} [{reason}]"
+        previous_reason = reason
+        previous_outcome = row["outcome"]
+        lines.append((datetime.fromisoformat(row["started"]), text))
+    return "\n".join(
+        f"{stamp.astimezone().strftime('%H:%M:%S.%f')[:-3]}  {text}"
+        for stamp, text in sorted(lines, key=lambda item: item[0])
+    )
+
+
+def _run_title(event):
+    return (
+        f"{WORKFLOW_NAMES[event.workflow_id]}  ·  {event.version}\n"
+        f"执行  {event.run_id}\n批次  {event.batch_id}"
+    )
+
+
+class _LogText(QPlainTextEdit):
+    def __init__(self):
+        super().__init__()
+        self.setReadOnly(True)
+        self.setAccessibleName("本机执行日志")
+        self.setPlaceholderText("暂无执行记录")
+        self.copy_button = button("复制日志")
+        self.copy_button.setEnabled(False)
+        self.copy_button.clicked.connect(self._copy_log)
+        self._run_id = None
+        self._title = ""
+
+    def display(self, events, entries):
+        event = events[-1][0] if events else None
+        run_id = event.run_id if event else None
+        changed = run_id != self._run_id
+        if not changed and self.textCursor().hasSelection():
+            return
+        text = _log_text(events, entries) if event else ""
+        if not changed and text == self.toPlainText():
+            return
+        self._run_id = run_id
+        self._title = _run_title(event) if event else ""
+        self.copy_button.setEnabled(bool(text))
+        self.copy_button.setText("复制日志")
+        scroll = self.verticalScrollBar()
+        previous = scroll.value()
+        follow = changed or previous == scroll.maximum()
+        self.setPlainText(text)
+        scroll.setValue(scroll.maximum() if follow else previous)
+
+    def _copy_log(self):
+        QApplication.clipboard().setText(self._title + "\n" + self.toPlainText())
+        self.copy_button.setText("已复制")
+
+
+class AdsLogWindow(QDialog):
+    """A modeless view that can stay open while the operator starts or pauses tasks."""
+
+    def __init__(self, parent, root, owner):
+        super().__init__(parent)
+        self.root = root
+        self.owner = owner
+        self.setWindowTitle("Google Ads 执行日志")
+        self.setWindowFlag(Qt.WindowType.WindowMinMaxButtonsHint)
+        self.resize(min(880, max(680, parent.width() - 56)), min(620, max(430, parent.height() - 56)))
+        body = QVBoxLayout(self)
+        body.setContentsMargins(20, 18, 20, 18)
+        body.setSpacing(12)
+        self.runs = Choice()
+        self.runs.setAccessibleName("选择执行记录")
+        self.runs.setMinimumContentsLength(20)
+        self.runs.setSizeAdjustPolicy(Choice.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.log = _LogText()
+        self.status = label("", "muted", True)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(12)
+        toolbar.addWidget(label("执行日志", "title"))
+        toolbar.addWidget(self.runs, 1)
+        toolbar.addWidget(self.log.copy_button)
+        body.addLayout(toolbar)
+        body.addWidget(self.status)
+        body.addWidget(self.log, 1)
+        self.timer = QTimer(self)
+        self.timer.setInterval(1500)
+        self.timer.timeout.connect(self.refresh)
+        self.finished.connect(self.timer.stop)
+        self.runs.currentIndexChanged.connect(self._selected)
+        self._pinned = None
+        self._choices = []
+
+    def open_for(self, run_id=None):
+        self._pinned = run_id
+        self.refresh()
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.timer.start()
+
+    def _selected(self):
+        self._pinned = self.runs.currentData()
+        self.refresh()
+
+    def refresh(self):
+        try:
+            rows = ads_log.recent_runs(self.root, self.owner)
+            run_id = self._pinned or (rows[0]["run_id"] if rows else None)
+            events = journal.timeline(self.root, run_id, ads_owner=self.owner) if run_id else []
+            entries = ads_log.entries(self.root, run_id, self.owner) if events else []
+        except (OSError, sqlite3.Error):
+            self.status.setText("无法读取本机日志，正在等待下次刷新。")
+            return
+
+        choices = [("跟随最新执行", None)]
+        for row in rows:
+            stamp = datetime.fromisoformat(row["started"]).astimezone().strftime("%m-%d %H:%M:%S")
+            name = row["container_code"] or "等待创建"
+            choices.append((f"{stamp}   ·   环境 {name}   ·   {row['run_id'][:8]}", row["run_id"]))
+        if events and self._pinned and not any(key == self._pinned for _, key in choices):
+            choices.append((f"历史执行  ·  {self._pinned[:8]}", self._pinned))
+        with QSignalBlocker(self.runs):
+            if choices != self._choices and not self.runs.view().isVisible():
+                self._choices = choices
+                self.runs.clear()
+                for text, key in choices:
+                    self.runs.addItem(text, key)
+            self.runs.setCurrentIndex(max(0, self.runs.findData(self._pinned)))
+
+        self.log.display(events, entries)
+        if not events:
+            self.status.setText("启动任务后，日志会自动显示在这里。")
+            return
+        last = events[-1][0]
+        started = events[0][0].occurred_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        self.status.setText(
+            f"{journal.OUTCOMES[last.status]}  ·  {started}  ·  第 {last.row_number} 行  ·  执行 {run_id[:8]}"
+        )
+
+
 def show_timeline(parent, root, run_id, *, ads_owner=None):
     dialog = QDialog(parent)
     dialog.setWindowTitle("任务步骤")
-    dialog.resize(680, min(580, max(450, parent.height() - 56)))
+    width = min(840, max(680, parent.width() - 56)) if ads_owner else 680
+    dialog.resize(width, min(580, max(450, parent.height() - 56)))
     body = QVBoxLayout(dialog)
     body.setContentsMargins(22, 20, 22, 20)
     title = label("执行记录", "title")
@@ -77,12 +250,30 @@ def show_timeline(parent, root, run_id, *, ads_owner=None):
     grid = table(["本机时间", "步骤", "用时", "记录状态"])
     grid.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
     note = label("", "muted", True)
-    for widget in [title, subtitle, grid, note]:
-        body.addWidget(widget)
+    body.addWidget(title)
+    body.addWidget(subtitle)
+    if ads_owner:
+        tabs = QTabWidget()
+        tabs.setDocumentMode(True)
+        log = _LogText()
+        tabs.addTab(grid, "步骤概览")
+        tabs.addTab(log, "执行日志")
+        log.copy_button.setObjectName("link")
+        tabs.setCornerWidget(log.copy_button)
+        body.addWidget(tabs, 1)
+    else:
+        body.addWidget(grid)
+    body.addWidget(note)
 
     def refresh():
+        showing_log = ads_owner and tabs.currentWidget() == log
+        if ads_owner:
+            log.copy_button.setVisible(bool(showing_log))
         try:
             events = journal.timeline(root, run_id, ads_owner=ads_owner)
+            if showing_log:
+                entries = ads_log.entries(root, run_id, ads_owner)
+                log.display(events, entries)
         except (OSError, sqlite3.Error):
             note.setText("无法读取本机记录。")
             return
@@ -91,9 +282,7 @@ def show_timeline(parent, root, run_id, *, ads_owner=None):
             return
         last = events[-1][0]
         title.setText(f"第 {last.row_number} 行   ·   {journal.OUTCOMES[last.status]}")
-        subtitle.setText(
-            f"{WORKFLOW_NAMES[last.workflow_id]}  ·  {last.version}\n任务  {run_id}\n批次  {last.batch_id}"
-        )
+        subtitle.setText(_run_title(last))
         grid.setRowCount(len(events))
         for index, (event, receipt) in enumerate(events):
             stamp = event.occurred_at.astimezone().strftime("%H:%M:%S")
@@ -105,6 +294,9 @@ def show_timeline(parent, root, run_id, *, ads_owner=None):
             if event.step == last.failed_step:
                 grid.item(index, 1).setForeground(QColor("#ae431b"))
         parts = [last.occurred_at.astimezone().strftime("%Y-%m-%d")]
+        if showing_log:
+            note.setText(parts[0] + "    " + ("本机时间" if entries else "此记录仅有步骤概览"))
+            return
         if last.failed_step:
             parts.append("异常步骤 · " + journal.STEPS[last.failed_step])
         if last.error_code:
@@ -118,6 +310,8 @@ def show_timeline(parent, root, run_id, *, ads_owner=None):
         note.setText("    ".join(parts))
 
     refresh()
+    if ads_owner:
+        tabs.currentChanged.connect(refresh)
     timer = QTimer(dialog)
     timer.timeout.connect(refresh)
     timer.start(1500)
@@ -130,8 +324,8 @@ class TaskResources:
     """Resource readout and per-install limit shared by Ads and the preview tool."""
 
     def __init__(self, limit):
-        self.limit = QSpinBox()
-        self.limit.setButtonSymbols(QSpinBox.ButtonSymbols.PlusMinus)
+        self.limit = FormSpinBox()
+        self.limit.setButtonSymbols(FormSpinBox.ButtonSymbols.PlusMinus)
         self.limit.setAccessibleName("最高并发数")
         self.limit.setRange(1, MAX_CONCURRENCY)
         self.limit.setValue(limit)

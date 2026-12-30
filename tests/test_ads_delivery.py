@@ -21,6 +21,8 @@ from client import ads, ads_browser, ads_catalog, reporting, storage
 from client.ads_inputs import parse_request
 from client.hubstudio import Environments
 from client.tasks import journal
+from client.workflows import bundle
+from contracts.ads_catalog import graph_digest, normalize_graph
 
 CATALOG = "admin/workflows/ads-onboarding"
 
@@ -45,8 +47,7 @@ def test_desktop_form_to_packaged_extension_and_console(
     context, bridge = chromium
     page, tab = prepared_tab(context)
     page.evaluate("render('verification');render('verified')")
-    if create_environment:
-        page.locator(".email").evaluate("(el, email) => el.textContent = email", EMAIL)
+    page.locator(".email").evaluate("(el, email) => el.textContent = email", EMAIL)
     expected = "42" if create_environment else "10001"
 
     class FixtureBrowser:
@@ -58,7 +59,7 @@ def test_desktop_form_to_packaged_extension_and_console(
             return bridge.send(op, **payload)
 
     @contextmanager
-    def session(hub, code, *, resume_marker=None, expected_team=None):
+    def session(hub, code, *, resume_marker=None, expected_team=None, **options):
         assert code == expected
         yield FixtureBrowser(), SimpleNamespace(group_code=expected_team or "", marker="temporary")
 
@@ -86,14 +87,14 @@ def test_desktop_form_to_packaged_extension_and_console(
         window.show_page(5)
         settle()
         view = window.ads
+        view.choose_environment("10001")
         assert view.version == "1.0.0" and view.editor.isVisible()
         view.mode.setCurrentIndex(view.mode.findData("check"))
-        view.env.setCurrentIndex(view.env.findData("10001"))
+        view.email.setText(EMAIL)
         if create_environment:
             view.env_source.setCurrentIndex(EnvironmentSource.NEW)
-            assert not view.editor.isVisible() and not view.env.isVisible()
+            assert not view.editor.isVisible() and view.env.isVisible() and not view.env.isEnabled()
             assert view.run.text() == "新建并执行"
-            view.email.setText(EMAIL)
             view.email_password.setText("test-mail-password")
             view.proxy_host.setText("proxy.example.test:1080:test-login:test-proxy-password")
             view.proxy_host.editingFinished.emit()
@@ -101,7 +102,6 @@ def test_desktop_form_to_packaged_extension_and_console(
             assert view.proxy_password.text() == "test-proxy-password"
             assert view._request()[0].environment == ""
         view.task_id.setText("desk-check")
-        view.cid.setText("1234567890")
         assert view.run.isEnabled()
         view.run.click()
         view.run.click()
@@ -111,7 +111,7 @@ def test_desktop_form_to_packaged_extension_and_console(
         assert view.table.item(0, 1).text() == expected
         assert not view.email_password.text() and not view.proxy_password.text()
         assert len(fake.writes) == (2 if create_environment else 0)
-        assert not view.cid.text() and page.evaluate("steps.length") == 0
+        assert not view.email.text() and page.evaluate("steps.length") == 0
         uploaded = system.api.get("dashboard/tasks").raise_for_status()
         assert uploaded.json()["total"] == 1 and uploaded.json()["items"][0]["status"] == "verified"
         assert "desk-check" not in uploaded.text and "1234567890" not in uploaded.text
@@ -119,6 +119,82 @@ def test_desktop_form_to_packaged_extension_and_console(
     finally:
         window.shutdown()
         window.close()
+
+
+@pytest.mark.skipif(os.environ.get("AM_TEST_AUTOMA") != "1", reason="needs isolated local Chromium")
+def test_published_graph_roundtrips_through_packaged_editor(system, chromium, monkeypatch, tmp_path):
+    """Local console → client → isolated MV3 editor → export, with no browser task submitted."""
+    from playwright.sync_api import expect
+    from test_workflow_catalog import edited_export, export
+
+    context, bridge = chromium
+    path = bundle.prepare(tmp_path) / "ads-onboarding.automa.json"
+    packaged = json.loads(path.read_bytes())
+    assert packaged == json.loads(
+        Path("deploy/automa/extension/ads-onboarding.automa.json").read_bytes()
+    )
+    assert packaged == json.loads(Path("dist/automa/ads-onboarding.automa.json").read_bytes())
+    assert ads._editor_source(system.data, system.profile) is None
+    initial = publish(system, 0, "1.0.0")
+    assert initial["digest"] == graph_digest(normalize_graph(packaged))
+
+    @contextmanager
+    def session(hub, environment, **options):
+        assert environment == "10001"
+        yield bridge, SimpleNamespace(marker="isolated", group_code="")
+
+    monkeypatch.setattr(ads_browser, "session", session)
+    captured = []
+
+    def inspect(message):
+        if not message.startswith("Automa 已打开"):
+            return
+        launcher = context.pages[0]
+        for _ in range(80):
+            launcher.wait_for_timeout(100)
+            editor = next((page for page in context.pages if "/newtab.html#" in page.url), None)
+            if editor:
+                break
+        assert editor
+        version, digest, expected = ads_catalog.definition(system.data, system.profile, "")
+        expect(editor.locator(".vue-flow__node")).to_have_count(len(expected["nodes"]))
+        expect(editor.locator(".vue-flow__edge")).to_have_count(len(expected["edges"]))
+        for node in editor.locator(".vue-flow__node").all():
+            expect(node).to_be_in_viewport(ratio=1)
+        assert bridge.send("admin", environment="10001").get("error") == "editor-open"
+        editor.locator('button[aria-label="执行"],button[aria-label="Execute"]').click()
+        dialog = editor.locator("#am-ads-editor")
+        expect(dialog).to_be_visible()
+        with editor.expect_download() as event:
+            dialog.get_by_role("button", name="导出发布文件").click()
+        graph = normalize_graph(json.loads(event.value.path().read_bytes()))
+        assert version in message and digest == graph_digest(graph) and graph == expected
+        assert "private draft" not in editor.evaluate(
+            "async () => JSON.stringify(await chrome.storage.local.get(null))"
+        )
+        captured.append((editor.url, graph["nodes"][-1]["data"].get("intervalSeconds")))
+        editor.close()
+
+    ads.open_editor(system.data, "10001", ready=inspect)
+    system.api.post(
+        CATALOG + "/publish",
+        json={"graph": export(23), "version": "1.0.1", "expected_revision": 1},
+    ).raise_for_status()
+    source = ads._editor_source(system.data, system.profile)
+    assert bridge.send("admin", environment="10001", source={**source, "intervalSeconds": 24}) == {
+        "error": "catalog-mismatch"
+    }
+    ads.open_editor(system.data, "10001", ready=inspect)
+    system.api.post(CATALOG + "/1.0.0/activate", json={"expected_revision": 2}).raise_for_status()
+    ads.open_editor(system.data, "10001", ready=inspect)
+    assert [interval for _, interval in captured] == [15, 23, 15]
+    assert captured[0] == captured[2] and captured[0][0] != captured[1][0]
+    system.api.post(
+        CATALOG + "/publish",
+        json={"graph": edited_export(), "version": "2.0.0", "expected_revision": 3},
+    ).raise_for_status()
+    ads.open_editor(system.data, "10001", ready=inspect)
+    assert captured[-1][1] is None and captured[-1][0] != captured[0][0]
 
 
 def publish(system, revision, version, interval=15):
@@ -173,7 +249,7 @@ def test_published_flow_heartbeat_late_member_and_rollback(system, tmp_path, mon
             }
 
     @contextmanager
-    def session(hub, code, *, resume_marker=None, expected_team=None):
+    def session(hub, code, *, resume_marker=None, expected_team=None, **options):
         yield Browser(), SimpleNamespace(group_code=expected_team or "", marker="marker")
 
     monkeypatch.setattr(ads_browser, "session", session)

@@ -319,6 +319,20 @@ class Environments:
         if hold:
             if status.code == self.api.config.opened and self._ours(hold, status):
                 return row("已打开", "由本客户端打开", "关闭")
+            # A restart loses the ephemeral port map. If HubStudio omits the
+            # PID, preserve the original process for resume_port to revalidate.
+            # This is not sufficient evidence to connect or offer a close action.
+            if (
+                status.code == self.api.config.opened
+                and status.pid is None
+                and hold.state == "OWNED"
+                and hold.marker
+                and hold.marker not in self._ports
+                and hold.pid
+                and hold.created is not None
+                and process_identity(hold.pid, hold.marker) == hold.created
+            ):
+                return row("需检查", "原进程仍在运行，请从原任务继续核对浏览器连接")
             if hold.state != "CHECK":
                 storage.set_hold(self.data_dir, replace(hold, state="CHECK"))
             return row("需检查", "请在 Hubstudio 核实关闭后手动刷新")
@@ -327,6 +341,43 @@ class Environments:
         if status.code in ("1", "2"):
             return row("启动中" if status.code == "1" else "关闭中", "等待 Hubstudio 确认")
         return row("未知", "请在 Hubstudio 核实环境状态后刷新")
+
+    def resume_port(self, hold: Hold, recover: Callable[[], int], expected_team: str = "") -> int:
+        """Revalidate this launch only. Never classify, release, start or stop a browser."""
+        code = hold.container_code
+        with self._control:
+            if hold.state != "OWNED" or not hold.marker or not hold.pid or hold.created is None:
+                raise ClientError("无法确认原任务的浏览器归属，请先核对原实例。")
+            if expected_team and hold.group_code and expected_team != hold.group_code:
+                raise ClientError("Hubstudio 团队已切换，请核实后刷新。")
+            expected = hold.group_code or expected_team or self.api.groups.get(code, "")
+            name, group = self.api.environment(code, expected, resume=True)
+            self.names[code], self.api.groups[code] = name, group
+            status = self.api.statuses([code], expected_team=group)[code]
+            if status.code in ("1", "2"):
+                raise ClientError("原环境正在启动或关闭，请等待状态稳定后从原任务继续。")
+            if status.code == self.api.config.closed:
+                raise ClientError("原浏览器已关闭，请先核对上次操作和原环境，未重新打开。")
+            if status.code != self.api.config.opened:
+                raise ClientError("HubStudio 未能确认原环境的运行状态，请检查本地 API 后重试。")
+            if status.pid is not None and status.pid != hold.pid:
+                raise ClientError("原环境进程已变化，禁止连接其他实例。")
+            if storage.holds(self.data_dir).get(code) != hold:
+                raise ClientError("原环境占用已变化，请核对原任务后再试。")
+
+        # Discovery may wait for a local browser endpoint. Don't block other
+        # workers or retain the updater lock, and recheck before adopting it.
+        port = recover()
+        with self.operation():
+            if (
+                storage.holds(self.data_dir).get(code) != hold
+                or self.api.groups.get(code) != group
+                or local_listener(port, hold) != hold.pid
+                or process_identity(hold.pid, hold.marker) != hold.created
+            ):
+                raise ClientError("原环境归属或浏览器连接已变化，已停止续跑。")
+            self._ports[hold.marker] = port
+        return port
 
     def refresh_hold(
         self, code: str, *, expected_team: str = "", expected: Hold | None = None

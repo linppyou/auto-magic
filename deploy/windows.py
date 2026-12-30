@@ -1,6 +1,7 @@
 """Windows x64 build entry point. Always run from the repository root."""
 
 import argparse
+import importlib.util
 import os
 import shutil
 import struct
@@ -82,15 +83,28 @@ def main():
         encoding="utf-8",
     )
     bundle.checked_bytes()
+    barcode = importlib.util.find_spec("zxingcpp")
+    if barcode is None or barcode.origin is None:
+        raise RuntimeError("请安装客户端依赖 zxing-cpp。")
+    barcode_libs = Path(barcode.origin).parent.parent / "zxing_cpp.libs"
+    binaries = ["--add-binary", f"{barcode_libs};zxing_cpp.libs"] if barcode_libs.is_dir() else []
+    # RapidOCR imports its main class and inference backend lazily. PyInstaller's
+    # ONNX Runtime, NumPy, OpenCV and Shapely hooks collect the native libraries.
     freeze(
         entry,
         "AutoMagicApp",
         "--onedir",
         "--hidden-import=keyring.backends.Windows",
+        "--hidden-import=rapidocr.main",
+        "--hidden-import=rapidocr.inference_engine.onnxruntime.main",
+        "--collect-data=rapidocr",
+        "--recursive-copy-metadata=rapidocr",
+        "--recursive-copy-metadata=onnxruntime",
         "--add-data",
         f"{bundle.archive_path()};client/workflows",
         "--collect-submodules=tuf",
         "--collect-submodules=securesystemslib",
+        *binaries,
     )
     build(keys, dist / "AutoMagicApp", dist / "releases", args.version, args.revision, 90)
     if args.setup_url:

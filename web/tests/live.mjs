@@ -193,6 +193,18 @@ try {
   await expect(timeline.getByText('预览已核对')).toBeVisible()
   await shot('timeline')
   await page.keyboard.press('Escape')
+  const adsRun = { ...sample, run_id: randomBytes(16).toString('hex'), workflow_id: 'ads-onboarding' }
+  await report([
+    { ...adsRun, sequence: 1, step: 'ads_api', status: 'running', occurred_at: new Date().toISOString() },
+    { ...adsRun, sequence: 2, step: 'finish', status: 'api_approved', occurred_at: new Date().toISOString() },
+  ])
+  await page.getByLabel('任务状态').selectOption('api_approved')
+  await expect(page.locator('tbody tr')).toHaveCount(1)
+  await expect(page.locator('tbody tr')).toContainText('API 权限已获批')
+  await button('查看步骤').click()
+  await expect(timeline.getByText('Ads API 接入')).toBeVisible()
+  await expect(timeline.getByText('API 权限已获批')).toBeVisible()
+  await page.keyboard.press('Escape')
   await button('设备列表').click()
   await expect(row.getByText('空闲', { exact: true })).toBeVisible()
 

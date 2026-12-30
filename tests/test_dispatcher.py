@@ -57,13 +57,21 @@ def machine(tmp_path, monkeypatch):
             if code in state.leaks:
                 raise storage.ClientError("未确认关闭")
 
-    def dispatch(port, payload, guard, *, on_send):
+    def dispatch(port, payload, guard, *, on_send, version_name):
         on_send()
         state.sent.append(payload["run_id"])
         return {**payload, "status": "previewed", "fields": payload["inputs"]}
 
     monkeypatch.setattr(hub, "preview_session", preview)
-    monkeypatch.setattr(workflows.bundle, "prepare", lambda _: tmp_path)
+    monkeypatch.setattr(
+        workflows.bundle,
+        "active",
+        lambda root: SimpleNamespace(
+            path=root,
+            digest=workflows.bundle.DIGEST,
+            version_name=workflows.bundle.RUNTIME_VERSION,
+        ),
+    )
     monkeypatch.setattr(workflows.transport, "dispatch", dispatch)
     return state
 

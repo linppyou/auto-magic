@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -19,6 +20,15 @@ from tuf.api.metadata import (
 )
 
 from contracts.archive import validate
+from contracts.plugin_manifest import plugin_manifest
+from contracts.plugin_release import (
+    MAX_PACKAGE_BYTES,
+    PLUGIN_ID,
+    PROTOCOL,
+    validate_plugin_archive,
+    verify_plugin_bundle,
+)
+from contracts.plugin_release import artifact_name as plugin_artifact_name
 from contracts.release import artifact_name, verify_bundle, version_tuple
 
 
@@ -47,8 +57,6 @@ def sign(
     days: int = 90,
 ) -> bytes:
     version_tuple(min_updater)
-    if revision <= 0 or not 1 <= days <= 365:
-        raise ValueError("修订号须为正数，有效期须为 1–365 天")
     with package.open("rb") as src:
         target = TargetFile.from_data(artifact_name(version), src, ["sha256"])
     target.unrecognized_fields["custom"] = {
@@ -60,6 +68,14 @@ def sign(
         "revision": revision,
         "db_schema": 1,
     }
+    encoded = _sign_target(keys, target, revision, days)
+    verify_bundle(encoded, package, keys / "root.json")
+    return encoded
+
+
+def _sign_target(keys: Path, target: TargetFile, revision: int, days: int) -> bytes:
+    if type(revision) is not int or not 0 < revision < 2**63 or not 1 <= days <= 365:
+        raise ValueError("修订号须为正数，有效期须为 1–365 天")
     expiry = datetime.now(UTC) + timedelta(days=days)
     bundle = {}
 
@@ -75,9 +91,77 @@ def sign(
     targets = signed(Targets(version=revision, expires=expiry, targets={target.path: target}))
     snapshot = signed(Snapshot(version=revision, expires=expiry, meta={"targets.json": targets}))
     signed(Timestamp(version=revision, expires=expiry, snapshot_meta=snapshot))
-    encoded = json.dumps(bundle, indent=2).encode()
-    verify_bundle(encoded, package, keys / "root.json")
+    return json.dumps(bundle, indent=2).encode()
+
+
+def sign_plugin(
+    keys: Path,
+    package: Path,
+    version: str,
+    revision: int,
+    min_client: str,
+    max_client: str | None = None,
+    *,
+    protocol: int = PROTOCOL,
+    days: int = 90,
+) -> bytes:
+    if not 0 < package.stat().st_size <= MAX_PACKAGE_BYTES:
+        raise ValueError("插件包过大或为空")
+    with ZipFile(package) as archive:
+        validate_plugin_archive(archive)
+        plugin_manifest(archive, version)
+    with package.open("rb") as stream:
+        target = TargetFile.from_data(plugin_artifact_name(version), stream, ["sha256"])
+    target.unrecognized_fields["custom"] = {
+        "plugin": PLUGIN_ID,
+        "version": version,
+        "revision": revision,
+        "protocol": protocol,
+        "min_client": min_client,
+        "max_client": max_client,
+    }
+    encoded = _sign_target(keys, target, revision, days)
+    verify_plugin_bundle(encoded, package, keys / "root.json")
     return encoded
+
+
+def build_plugin(
+    keys: Path,
+    archive: Path,
+    output: Path,
+    version: str,
+    revision: int,
+    min_client: str,
+    max_client: str | None,
+    protocol: int,
+    days: int,
+) -> None:
+    package = output / plugin_artifact_name(version)
+    if not 0 < archive.stat().st_size <= MAX_PACKAGE_BYTES:
+        raise ValueError("插件包过大或为空")
+    output.mkdir(parents=True, exist_ok=True)
+    manifest = package.with_suffix(".json")
+    with package.open("xb") as stream:
+        try:
+            with archive.open("rb") as source:
+                shutil.copyfileobj(source, stream)
+            stream.flush()
+            signed = sign_plugin(
+                keys, package, version, revision, min_client, max_client, protocol=protocol, days=days
+            )
+            with manifest.open("xb") as metadata:
+                try:
+                    metadata.write(signed)
+                    metadata.flush()
+                except OSError:
+                    metadata.close()
+                    manifest.unlink(missing_ok=True)
+                    raise
+        except BaseException:
+            stream.close()
+            package.unlink(missing_ok=True)
+            raise
+    print(package, manifest, sep="\n")
 
 
 def build(keys: Path, app: Path, output: Path, version: str, revision: int, days: int) -> None:
@@ -136,10 +220,31 @@ def main():
     release.add_argument("--version", required=True)
     release.add_argument("--revision", type=int, required=True)
     release.add_argument("--days", type=int, default=90)
+    plugin = commands.add_parser("build-plugin")
+    plugin.add_argument("--package", type=Path, required=True)
+    plugin.add_argument("--output", type=Path, default=Path("dist/plugins/automa"))
+    plugin.add_argument("--version", required=True)
+    plugin.add_argument("--revision", type=int, required=True)
+    plugin.add_argument("--min-client", required=True)
+    plugin.add_argument("--max-client")
+    plugin.add_argument("--protocol", type=int, default=PROTOCOL)
+    plugin.add_argument("--days", type=int, default=90)
     args = parser.parse_args()
     if args.job == "init":
         initialize(args.keys)
         print("请仅将此公开信任根部署到服务端和安装器", args.keys / "root.json")
+    elif args.job == "build-plugin":
+        build_plugin(
+            args.keys,
+            args.package,
+            args.output,
+            args.version,
+            args.revision,
+            args.min_client,
+            args.max_client,
+            args.protocol,
+            args.days,
+        )
     else:
         build(args.keys, args.app, args.output, args.version, args.revision, args.days)
 

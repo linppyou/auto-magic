@@ -10,10 +10,16 @@ from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
+from .google_otp import normalize_otp_secret
 from .storage import ClientError
 from .tasks import sheets
 
-MODES = {"create": "首次开户", "resume": "接续开户", "check": "仅检查状态"}
+MODES = {"create": "首次开户", "resume": "接续开户", "check": "仅检查状态", "api": "Ads API 接入"}
+API_ACTIONS = {
+    "create_project": "创建独立 Cloud 项目",
+    "enable_api": "启用 Google Ads API",
+    "apply_explorer": "申请 Explorer 权限",
+}
 ACTIONS = {
     "settings": "确认账号设置",
     "save_payment": "保存付款方式",
@@ -22,6 +28,7 @@ ACTIONS = {
     "submit_identity": "提交验证资料",
     "pay": "一次性付款",
 }
+ALL_ACTIONS = {**ACTIONS, **API_ACTIONS}
 BILLING = {
     "name": "付款人姓名",
     "street": "账单街道",
@@ -63,11 +70,14 @@ ENVIRONMENT_FIELDS = {
     "proxy_port": "代理端口",
     "proxy_username": "代理账号",
     "proxy_password": "代理密码",
+    "otp_secret": "Google 2FA 密钥",
 }
 MODES_BY_LABEL = {label: key for key, label in MODES.items()}
 MAX_ATTACHMENT = 8 * 1024 * 1024
 MAX_JSON = 24 * 1024 * 1024
 MAX_BULK_DATA = 64 * 1024 * 1024
+# C0 controls, ASCII space and Unicode line separators can appear as blanks in the form.
+_WEBSITE_PADDING = "".join(map(chr, range(0x21))) + "\u2028\u2029"
 
 
 @dataclass(frozen=True)
@@ -199,12 +209,17 @@ def _environment_settings(raw, environment, email):
     proxy_type = next((value for value in PROXY_TYPES if kind.lower() == value.lower()), None)
     if not proxy_type:
         raise ClientError("代理类型仅支持 Socks5、HTTP 或 HTTPS。")
+    raw_secret = _credential(data.get("otp_secret", ""), ENVIRONMENT_FIELDS["otp_secret"]).strip()
+    otp_secret = normalize_otp_secret(raw_secret)
+    if raw_secret and not otp_secret:
+        raise ClientError("Google 2FA 密钥请填写验证器提供的 Base32 设置密钥。")
     return {
         "name": name,
         "group": group,
         "email_password": _credential(data.get("email_password", ""), "邮箱密码"),
         "proxy_type": proxy_type,
         **_proxy_parts(data),
+        **({"otp_secret": otp_secret} if otp_secret else {}),
     }
 
 
@@ -319,7 +334,9 @@ def _materials(params, directory):
 def _authorization(value):
     auth = _object(value, {"actions", "amount", "currency"}, "任务预授权")
     actions = auth.get("actions", [])
-    if not isinstance(actions, list) or any(not isinstance(a, str) or a not in ACTIONS for a in actions):
+    if not isinstance(actions, list) or any(
+        not isinstance(a, str) or a not in ALL_ACTIONS for a in actions
+    ):
         raise ClientError("预授权动作无效。")
     if len(set(actions)) != len(actions):
         raise ClientError("同一任务的授权动作不能重复。")
@@ -339,7 +356,14 @@ def _authorization(value):
 
 
 def _website(value):
-    url = _text(value, "网站地址", 2048)
+    if not isinstance(value, str):
+        raise ClientError("网站地址请使用文本。")
+    url = value.strip(_WEBSITE_PADDING)
+    if len(url) > 2048:
+        raise ClientError("网站地址不能超过 2048 个字符。")
+    # urlsplit silently removes embedded tabs and line breaks.
+    if not url.isprintable():
+        raise ClientError("网站地址含有换行或其他不可打印字符，请填写单行网址。")
     if "://" not in url:
         url = "https://" + url
     try:
@@ -373,12 +397,12 @@ def parse_request(raw: dict, *, directory: Path | None = None) -> AdsRequest:
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", task_id):
         raise ClientError("请填写唯一任务编号，可用英文、数字、下划线、点和连字符，首位须为字母或数字。")
     if mode not in MODES:
-        raise ClientError("任务模式应为 create、resume 或 check。")
+        raise ClientError("任务模式应为 create、resume、check 或 api。")
     if version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ClientError("工作流版本应为数字版本号，例如 1.0.0。")
     data = _object(
         raw.get("params", {}),
-        {"email", "cid", "website_url", "billing", "identity", *REGION},
+        {"email", "cid", "website_url", "billing", "identity", "api_project", *REGION},
         "任务参数",
     )
     email = _text(data.get("email", ""), "Google 邮箱", 254).lower()
@@ -394,6 +418,20 @@ def parse_request(raw: dict, *, directory: Path | None = None) -> AdsRequest:
         raise ClientError("首次开户需要指定 Google 邮箱和网站地址。")
     params = {"email": email, "cid": cid.replace("-", "")}
     auth = _authorization(raw.get("authorization", {}))
+    project = _text(data.get("api_project", ""), "Cloud 项目 ID", 30)
+    grants = set(auth["actions"])
+    if project or mode == "api" or grants.intersection(API_ACTIONS):
+        if mode == "check" or not email:
+            raise ClientError("API 接入需要 Google 邮箱，请选择开户或 Ads API 接入模式。")
+        if project != "new" and not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
+            raise ClientError("请填写明确的 Cloud 项目 ID，或用 new 指定新项目。")
+        if ("create_project" in grants) != (project == "new"):
+            raise ClientError("只有 new 项目需要并允许授权创建独立 Cloud 项目。")
+        params["api_project"] = project
+    if mode == "api":
+        if grants.difference(API_ACTIONS) or any(data.get(k) for k in set(data) - set(params)):
+            raise ClientError("独立 API 任务仅接受邮箱、CID、项目和 API 专属授权。")
+        return AdsRequest(task_id, environment, mode, version, params, auth, new_environment)
     if mode == "check":
         if auth["actions"] or data.get("billing") or data.get("identity") or data.get("website_url"):
             raise ClientError("仅检查状态时请移除提交授权、网站、账单和验证资料。")
@@ -426,15 +464,34 @@ _DETAIL_COLUMNS = {
     "authorization.currency": "付款授权币种",
 }
 _LEGACY_COLUMNS = {**_TASK_COLUMNS, **_DETAIL_COLUMNS}
-_COLUMNS = {
+_ENV_COLUMNS = {
     **_TASK_COLUMNS,
-    **{f"new_environment.{key}": title for key, title in ENVIRONMENT_FIELDS.items()},
+    **{
+        f"new_environment.{key}": title
+        for key, title in ENVIRONMENT_FIELDS.items()
+        if key != "otp_secret"
+    },
     **_DETAIL_COLUMNS,
 }
+_API_COLUMNS = {
+    "params.api_project": "Cloud 项目 ID（可选）",
+    **{f"allow.{key}": f"授权 · {title}" for key, title in API_ACTIONS.items()},
+}
+_INTEGRATED_COLUMNS = {**_ENV_COLUMNS, **_API_COLUMNS}
+_COLUMNS = {**_INTEGRATED_COLUMNS, "new_environment.otp_secret": ENVIRONMENT_FIELDS["otp_secret"]}
+# Preserve historical header layouts, never infer grants by column position alone.
+_LAYOUTS = (
+    _COLUMNS,
+    _INTEGRATED_COLUMNS,
+    _ENV_COLUMNS,
+    {**_LEGACY_COLUMNS, **_API_COLUMNS},
+    _LEGACY_COLUMNS,
+)
 _CREDENTIAL_COLUMNS = {
     "new_environment.proxy_username",
     "new_environment.proxy_password",
     "new_environment.email_password",
+    "new_environment.otp_secret",
 }
 
 
@@ -466,12 +523,16 @@ def write_template(path: Path):
         hint = key
         if key == "environment":
             hint = "使用已有环境时只填环境 ID。新建时留空，填写 Google 邮箱及蓝色代理列。"
+        elif key == "params.api_project":
+            hint = "已有项目 ID，或填 new 并授权创建。留空跳过 API。"
         elif key == "new_environment.name":
             hint = "仅新建环境时填写，留空时用 Google 邮箱命名，最多 60 字符。"
         elif key == "new_environment.group":
             hint = "选填 HubStudio 中已有的分组名称。"
         elif key == "new_environment.email_password":
             hint = "选填。提供时将关联 Gmail 账号，请妥善保管含密码的文件。"
+        elif key == "new_environment.otp_secret":
+            hint = "选填验证器的 Base32 设置密钥，请妥善保管含密钥的文件。"
         elif key == "new_environment.proxy_type":
             hint = "新建环境时默认 Socks5。"
             options = PROXY_TYPES
@@ -540,11 +601,8 @@ def _sheet_rows(data):
         if row_number == 1:
             while cells and not cells[-1]:
                 cells.pop()
-            if cells == list(_COLUMNS.values()):
-                columns = _COLUMNS
-            elif cells == list(_LEGACY_COLUMNS.values()):
-                columns = _LEGACY_COLUMNS
-            else:
+            columns = next((layout for layout in _LAYOUTS if cells == list(layout.values())), None)
+            if columns is None:
                 raise ClientError("请使用 Google Ads 专用任务模板并保留表头。")
         elif row_number > 10_000:
             raise ClientError("表格行数过多，请删除多余的空行。")

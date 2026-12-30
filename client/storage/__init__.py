@@ -127,6 +127,12 @@ def initialize(data_dir: Path) -> None:
             CREATE INDEX IF NOT EXISTS pending_task_events
                 ON task_events(pending_device) WHERE pending_device IS NOT NULL;
             CREATE TABLE IF NOT EXISTS task_conflicts (run_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS ads_step_log (
+                id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, started TEXT NOT NULL,
+                operation TEXT NOT NULL, detail TEXT NOT NULL, outcome TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '', duration_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS ads_step_log_run ON ads_step_log(run_id, id);
             CREATE TABLE IF NOT EXISTS ads_catalog (
                 owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, version TEXT, role TEXT NOT NULL
             );
@@ -139,6 +145,13 @@ def initialize(data_dir: Path) -> None:
                 version TEXT NOT NULL, digest TEXT NOT NULL, stage TEXT, status TEXT NOT NULL,
                 message TEXT NOT NULL, updated TEXT NOT NULL, key_ref TEXT, sealed BLOB,
                 snapshot TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(owner,task_id)
+            );
+            CREATE TABLE IF NOT EXISTS ads_api_intents (
+                fingerprint TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS ads_api_projects (
+                owner TEXT NOT NULL, task_id TEXT NOT NULL, ref TEXT NOT NULL,
+                PRIMARY KEY(owner, task_id)
             );
             CREATE TABLE IF NOT EXISTS ads_cleanup (
                 owner TEXT NOT NULL, key_ref TEXT NOT NULL, PRIMARY KEY(owner,key_ref)

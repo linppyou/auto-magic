@@ -229,7 +229,16 @@ class Window(Desktop):
 
     def _run_pending_auth(self):
         if self._pending_auth and not self._active.intersection(
-            {"pulse", "flush", "update", "tasks", "ads-sync", "ads-data", "ads-load"}
+            {
+                "pulse",
+                "flush",
+                "update",
+                "tasks",
+                "ads-sync",
+                "ads-data",
+                "ads-load",
+                "ads-plugin-update",
+            }
         ):
             action, operation = self._pending_auth
             self._pending_auth = None
@@ -301,8 +310,6 @@ class Window(Desktop):
             self.last_refresh.setText(f"已等待 {elapsed} 秒")
         if self.current_page in (Page.PREVIEW_BATCH, Page.ADS):
             profile = self.profile
-            if self.current_page == Page.ADS and "ads-run" in self._active:
-                self.ads.reload()
             self._submit(
                 "measure",
                 lambda: (
@@ -359,7 +366,7 @@ class Window(Desktop):
         if (
             self._changing_account
             or self._id_action
-            or self._active & {"workflow", "ads-run", "ads-editor"}
+            or self._active & {"workflow", "ads-run", "ads-editor", "ads-plugin-update"}
         ):
             self.check_timer.start(15_000)
             return
@@ -670,14 +677,15 @@ class Window(Desktop):
                 self.ads.reload()
             self._sync_workflow()
             self._measure()
-        if section in (Page.ENVIRONMENTS, Page.PREVIEW, Page.ADS) or (
-            section == Page.PREVIEW_BATCH and not self._hub_ready
+        if section in (Page.ENVIRONMENTS, Page.PREVIEW) or (
+            section in (Page.PREVIEW_BATCH, Page.ADS) and not self._hub_ready
         ):
             self._refresh()
 
     def _poll(self):
         if (
             self.current_page in (Page.ENVIRONMENTS, Page.PREVIEW, Page.PREVIEW_BATCH, Page.ADS)
+            and not (self.current_page == Page.ADS and self._hub_ready)
             and self.isVisible()
             and not self.isMinimized()
         ) or any(row.state == "已打开" for row in self._rows):

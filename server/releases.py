@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from contracts.archive import validate
-from contracts.release import verify_bundle, version_tuple
+from contracts.release import MAX_METADATA_BYTES, verify_bundle, version_tuple
 
 from .auth import DB, Admin, Machine, Now, digest
 from .catalog import (
@@ -31,7 +31,6 @@ from .db import utc
 from .models import Audit, Device, Policy, Release, Target
 
 router = APIRouter()
-METADATA_LIMIT = 512 * 1024
 
 
 class Edit(BaseModel):
@@ -120,8 +119,8 @@ def upload(
 ):
     settings = request.app.state.settings
     notes = clean_notes(changelog)
-    raw = metadata.file.read(METADATA_LIMIT + 1)
-    if len(raw) > METADATA_LIMIT or (package.size or 0) > settings.max_package_bytes:
+    raw = metadata.file.read(MAX_METADATA_BYTES + 1)
+    if len(raw) > MAX_METADATA_BYTES or (package.size or 0) > settings.max_package_bytes:
         raise HTTPException(413, "上传文件过大")
     directory = settings.data_dir / "packages"
     directory.mkdir(exist_ok=True, mode=0o700)

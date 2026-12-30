@@ -1,6 +1,6 @@
 # Auto Magic · Automa 本机预览
 
-0.3.2 包含原有的内置表单预览、Gmail 和 Ads 节点，以及独立的 Google Ads 首次开户与验证流程。[运行说明](../../client/README.md#google-ads-开户与验证)包括授权、任务输入和审核续查。
+0.3.18 支持 Gmail 与 Googlemail 别名匹配、新版付款资料弹窗、银行卡保存回执和外层账单提交。扩展支持 Google 验证器登录、表单预览、可编辑画布以及按授权开户、提交身份资料、一次性付款和 Ads API 接入。[运行说明](../../client/README.md#google-ads-开户与验证)包括授权、任务输入和审核续查。
 
 管理员通过客户端的「管理员调试」打开原生 Automa 编辑器，按执行按钮后选择本次参数，可用「导出发布文件」生成仅含节点和连线的工作流定义。初始定义为 [ads-onboarding.automa.json](extension/ads-onboarding.automa.json)。旧广告系列创建节点与首次开户入口分别执行。
 
@@ -35,12 +35,12 @@ uv sync --locked --all-extras --group automa
 uv run --no-sync python -m deploy.automa build
 ```
 
-[构建脚本](package.py) 校验上游源码归档，排除顶层 business/，再应用[本地补丁](preview.patch)和[预览适配](overlay/)。依赖沿用上游 pnpm 锁并补充 SheetJS 完整性校验。通过 pnpm 9.15.9 禁用安装脚本，只显式调用构建入口。检查 webpack 的实际错误，不能只看上游打包命令退出码。
+[构建脚本](package.py) 校验上游源码归档，排除顶层 business/，再应用[本地补丁](preview.patch)和[预览适配](overlay/)。依赖沿用上游 pnpm 锁并补充 SheetJS 完整性校验。通过 pnpm 9.15.9 禁用安装脚本，只显式调用构建入口。扩展脚本和补丁使用 LF，ZIP 固定条目顺序、时间及平台标记，采用无压缩存储以避免不同 zlib 产生不同字节。变更扩展后应独立构建两次、比对内容和摘要，保留客户端的固定校验。
 
 | dist/automa/ 产物 | 用法 |
 | --- | --- |
-| auto-magic-preview-0.3.2.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
-| auto-magic-preview-0.3.2-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
+| auto-magic-preview-0.3.18.zip | 浏览器编辑器扩展包，根目录含 manifest.json |
+| auto-magic-preview-0.3.18-source.zip | 已应用补丁的上游源码、自有变更及构建脚本。保留与二进制对应的版本 |
 | *.zip.sha256 | 构建机生成的文件校验值。独立核对受信任构建结果，摘要本身不提供发布者身份认证 |
 | preview.automa.json、grouped.automa.json | 普通登记和分组登记的原生工作流。直接导入时使用本机回环测试页，客户端调用时改为扩展内置表单 |
 | ads-onboarding.automa.json | 供管理员编辑和手动发布的开户流程定义，不含任务资料 |
@@ -49,12 +49,17 @@ uv run --no-sync python -m deploy.automa build
 
 ## 桌面接入
 
-客户端从 [bundle.py](../../client/workflows/bundle.py) 读取受信任的版本与 SHA-256 摘要。源码调试读取 `dist/automa/auto-magic-preview-0.3.2.zip`，打包工具校验后将同一文件放入安装版。构建物有变动时需复核受信构建产物再更新固定摘要。
+客户端随包提供一个经过摘要校验的 Automa 版本。源码调试构建该基线时使用 `dist/automa/auto-magic-preview-0.3.18.zip`。总控也可以[独立发布签名插件](../README.md#独立发布-automa-插件)，成员在桌面端点击「更新插件」安装。
+
+插件包可以跨操作系统分发给兼容的 Chromium 环境。发布包的签名元数据声明客户端版本范围和通信协议版本。只修改页面标签、控件定位或页面识别时，可以保留现有协议并独立更新插件。接口的参数、返回结果或执行约定有变化时，先确认客户端和插件的兼容范围，再签署发布包。
+
+安装版使用安装目录内的公开信任根。源码和独立试用包可把同一个公开信任根配置到客户端的数据目录 `root.json`，然后连接对应的总控。每次启动只选定一个经过验证的插件目录，已经打开的环境仍使用首次启动时的目录。
 
 `preview.automa.json` 和 `grouped.automa.json` 分别定义普通、带分组的图。扩展入口 `overlay/desktop.js` 仅接收本机客户端的结构化值。扩展离屏页从包内取图，监听 Automa 终态，从绑定的标签页读回两个值及事件凭据。客户端使用本机 Chromium 调试连接，仅选择固定扩展的服务进程，没有开放接收网页命令的 HTTP 端口。连接逻辑使用 websocket-client，Playwright 仅供独立测试。
 
 ```sh
-AM_TEST_AUTOMA=1 uv run --no-sync python -m pytest -q tests/test_workflows.py tests/test_workflows_live.py
+node --test tests/*.test.mjs
+AM_TEST_AUTOMA=1 uv run --no-sync python -m pytest -q tests/test_workflows.py tests/test_workflows_live.py tests/test_ads*.py
 ```
 
 下方 `deploy.automa hub` 命令单独检查插件界面。客户端离屏验收使用 `deploy/automa/desktop_check.py`，需独立目录和与 Windows 构建匹配的测试解释器。不要在用户正式安装目录加入命令行解释器。
@@ -65,7 +70,7 @@ AM_TEST_AUTOMA=1 uv run --no-sync python -m pytest -q tests/test_workflows.py te
 
 ```powershell
 $environment = '2069996343'
-$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.3.2.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha = (Get-FileHash .\dist\automa\auto-magic-preview-0.3.18.zip -Algorithm SHA256).Hash.ToLowerInvariant()
 # 先将 $sha 与受信构建机的 .sha256 文件比对
 uv run --no-sync python -m deploy.automa hub --environment $environment --sha256 $sha --interactive
 ```

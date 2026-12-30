@@ -48,6 +48,7 @@ def test_new_environment_normalization_and_private_roundtrip(mode):
         proxy_type="SOCKS5",
         group="  Group A  ",
         email_password=" mail-example ",
+        otp_secret="jbsw y3dp ehpk 3pxp",
     )
     raw["mode"] = mode
     if mode == "check":
@@ -63,15 +64,23 @@ def test_new_environment_normalization_and_private_roundtrip(mode):
         "proxy_username": "demo",
         "proxy_password": "proxy:pass:word",
         "email_password": " mail-example ",
+        "otp_secret": "JBSWY3DPEHPK3PXP",
     }
     assert inputs.parse_request(asdict(request)) == request
     assert "proxy" not in repr(request)
     assert "mail-example" not in repr(request)
+    assert "JBSWY3DPEHPK3PXP" not in repr(request)
     assert "example.test" not in repr(request)
     assert not set(request.new_environment).intersection(request.params)
     if mode == "check":
         with pytest.raises(ClientError, match="仅检查"):
             inputs.parse_request(dict(raw, authorization={"actions": ["settings"]}))
+
+
+def test_new_environment_accepts_an_otp_secret_without_a_password():
+    request = inputs.parse_request(new_task(otp_secret="JBSWY3DPEHPK3PXP"))
+    assert request.new_environment["otp_secret"] == "JBSWY3DPEHPK3PXP"
+    assert request.new_environment["email_password"] == ""
 
 
 def test_proxy_shortcut_with_separate_credentials_and_ipv6():
@@ -125,6 +134,9 @@ def test_proxy_shortcut_with_separate_credentials_and_ipv6():
         {"proxy": "proxy:443", "group": "a/b"},
         {"proxy": "proxy:443", "email_password": 123},
         {"proxy": "proxy:443", "email_password": "hidden-test-value\nother"},
+        {"proxy": "proxy:443", "otp_secret": "hidden-test-value"},
+        {"proxy": "proxy:443", "otp_secret": "123456"},
+        {"proxy": "proxy:443", "otp_secret": 123456},
         {"proxy": "proxy:443", "extra": "hidden-test-value"},
         [],
         None,
@@ -183,6 +195,7 @@ def test_new_template_supports_mixed_sources_and_reports_exact_line(tmp_path):
         "代理账号": "demo",
         "代理密码": " proxy-example ",
         "邮箱密码": " mail-example ",
+        "Google 2FA 密钥": "jbsw y3dp ehpk 3pxp",
         "代理类型": "HTTP",
         "新环境分组": "Test",
         "新环境名称": "Demo",
@@ -200,6 +213,7 @@ def test_new_template_supports_mixed_sources_and_reports_exact_line(tmp_path):
         "proxy_username": "demo",
         "proxy_password": " proxy-example ",
         "email_password": " mail-example ",
+        "otp_secret": "JBSWY3DPEHPK3PXP",
     }
     sheet.append([])
     sheet.append(

@@ -10,7 +10,7 @@ from test_ads import device as device
 from test_hub_provision import EMAIL, PROXY
 from test_hub_provision import setup as setup
 
-from client import ads, ads_browser, ads_inputs, storage
+from client import ads, ads_browser, ads_inputs, ads_log, storage
 from client.ads_state import Checkpoint, find
 from client.hubstudio import Environments
 from client.hubstudio.api import HubError
@@ -42,7 +42,7 @@ def provision(device, setup, monkeypatch):
     closed = []
 
     @contextmanager
-    def session(hub, code, *, resume_marker=None, expected_team=None):
+    def session(hub, code, *, resume_marker=None, expected_team=None, **options):
         assert expected_team == (fake.team if code == "42" else None)
         entered.append(code)
         browser = Browser(
@@ -76,6 +76,9 @@ def test_resume_after_creation_retains_assigned_id_and_only_binds_once(device, p
         patch.setattr(hub.api, "_request", unavailable)
         first = ads.execute(device.root, task, hub=hub)
     assert first["environment"] == "42" and first["status"] == "paused"
+    rows = ads_log.entries(device.root, first["run_id"], device.profile.device_id)
+    assert any(row["operation"] == "hub.create" and row["outcome"] == "ok" for row in rows)
+    assert any(row["operation"] == "hub.verify" and row["outcome"] == "failed" for row in rows)
     assert not entered and not closed
     saved = find(device.root, device.profile.device_id, task.task_id)
     pending = Checkpoint.restore(device.root, saved)
@@ -155,6 +158,7 @@ def test_environment_table_shortcut_picks_exact_id_without_launching(device, mon
     from test_client_ui import settle
 
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtGui import QAction, QKeySequence
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
 
@@ -179,6 +183,10 @@ def test_environment_table_shortcut_picks_exact_id_without_launching(device, mon
             cell = window.table.cellWidget(index, window.table.ACTIONS)
             return [b for b in cell.findChildren(QPushButton) if b.text() == "填入任务"]
 
+        window.show_page(Page.ADS)
+        assert window.ads.creating
+        window.show_page(Page.ENVIRONMENTS)
+        settle(app, window)
         assert not shortcuts(2)
         shortcuts(1)[0].click()
         settle(app, window)
@@ -190,18 +198,40 @@ def test_environment_table_shortcut_picks_exact_id_without_launching(device, mon
         view.email.setText(EMAIL)
         view.env_source.setCurrentIndex(EnvironmentSource.NEW)
         view.proxy_host.setFocus()
-        QTest.keyClicks(view.proxy_host, "192.0.2.4:3100:demo:se]cret")
-        assert view.proxy_host.echoMode() == QLineEdit.EchoMode.Password
-        view.proxy_host.editingFinished.emit()
+        app.clipboard().setText("192.0.2.4:3100:demo:se]cret")
+        QTest.keySequence(view.proxy_host, QKeySequence(QKeySequence.StandardKey.Paste))
         assert view.proxy_host.text() == "192.0.2.4" and view.proxy_port.text() == "3100"
-        assert view.proxy_host.echoMode() == QLineEdit.EchoMode.Normal
         assert view.proxy_username.text() == "demo" and view.proxy_password.text() == "se]cret"
-        view.proxy_host.setText("2001:1234:1234:1234:1234:1234:1234:1234")
+
+        app.clipboard().setText("[2001:db8::2]:8080:other:user:pass")
+        menu = view.proxy_host.createStandardContextMenu()
+        menu.findChild(QAction, "edit-paste").trigger()
+        menu.deleteLater()
+        assert view.proxy_host.text() == "2001:db8::2" and view.proxy_port.text() == "8080"
+        assert view.proxy_username.text() == "other" and view.proxy_password.displayText() == "user:pass"
+
+        app.clipboard().setText("2001:1234:1234:1234:1234:1234:1234:1234")
+        view.proxy_host.selectAll()
+        view.proxy_host.paste()
         view.proxy_host.editingFinished.emit()
         assert view.proxy_host.text() == "2001:1234:1234:1234:1234:1234:1234:1234"
-        view.email_password.setText("masked")
-        assert view._request()[0].new_environment["name"] == EMAIL
+        assert view.proxy_port.text() == "8080" and view.proxy_username.text() == "other"
+
+        view.proxy_host.clear()
+        QTest.keyClicks(view.proxy_host, "proxy.example.test:1080:demo:typed")
+        assert view.proxy_host.displayText() == "proxy.example.test:1080:demo:typed"
+        view.proxy_host.editingFinished.emit()
+        assert view.proxy_host.text() == "proxy.example.test" and view.proxy_password.text() == "typed"
+
+        view.email_password.setText("test-password")
+        view.otp_secret.setText("jbsw y3dp ehpk 3pxp")
+        assert not view.otp_secret.isHidden()
+        assert view.otp_secret.echoMode() == QLineEdit.EchoMode.Normal
+        configuration = view._request()[0].new_environment
+        assert configuration["name"] == EMAIL
+        assert configuration["otp_secret"] == "JBSWY3DPEHPK3PXP"
         view.env_source.setCurrentIndex(EnvironmentSource.EXISTING)
+        assert not view.otp_secret.isHidden() and not view.otp_secret.isEnabled()
         selected = view._request()[0]
         assert selected.environment == "102" and not selected.new_environment
         rows.pop(1)
@@ -210,6 +240,8 @@ def test_environment_table_shortcut_picks_exact_id_without_launching(device, mon
         assert not view.env.currentData() and not view.run.isEnabled()
         view.env_source.setCurrentIndex(EnvironmentSource.NEW)
         assert view.run.isEnabled()
+        view._clear()
+        assert not view.otp_secret.text()
     finally:
         window.shutdown()
         window.close()
